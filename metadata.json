@@ -1,0 +1,6 @@
+{
+  "name": "عمران مول | EMRAN MALL",
+  "description": "موقع عروض ومنتجات عمران مول الإلكتروني — تصفح الأسعار والعروض اليومية عبر مسح رمز QR مع لوحة تحكم متكاملة لإدارة المنتجات والأقسام.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

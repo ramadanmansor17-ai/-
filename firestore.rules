@@ -1,0 +1,315 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL PRIMITIVES ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(dateKey) {
+      return dateKey is string && dateKey.size() == 10 && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'ramadanmansor17@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isStoreOpen() {
+      return !exists(/databases/$(database)/documents/settings/store) ||
+        get(/databases/$(database)/documents/settings/store).data.isStoreClosed != true;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNonNegativeNumber(data, key) {
+      return !(key in data) || (data[key] is number && data[key] >= 0 && data[key] <= 1000000);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptionalStringList(data, key, maxSize) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxSize &&
+        (data[key].size() == 0 || (data[key][0] is string && data[key][0].size() >= 1 && data[key][0].size() <= 100))
+      );
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidStoreSettings(data) {
+      return data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
+        data.storeSubtitle is string && data.storeSubtitle.size() <= 120 &&
+        data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 20 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.address is string && data.address.size() <= 300 &&
+        data.openingHours is string && data.openingHours.size() <= 200 &&
+        data.publicUrl is string && data.publicUrl.size() <= 500 &&
+        data.isStoreClosed is bool &&
+        data.closedMessage is string && data.closedMessage.size() >= 1 && data.closedMessage.size() <= 300 &&
+        isOptionalStringList(data, 'branches', 20) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidCategory(data, docId) {
+      return data.id is string && data.id == docId && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.createdAt is string && data.createdAt.size() <= 60 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidFallbackKind(data) {
+      return !('fallbackKind' in data) || data.fallbackKind in [
+        'meat',
+        'produce',
+        'dairy',
+        'pantry',
+        'canned',
+        'detergent',
+        'beverage',
+        'sweets',
+        'special',
+        'nuts',
+        'personal',
+        'household'
+      ];
+    }
+
+    function isValidProduct(data, docId) {
+      return data.id is string && data.id == docId && isValidId(data.id) &&
+        data.imageUrl is string && data.imageUrl.size() <= 300000 &&
+        isValidFallbackKind(data) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.price is number && data.price >= 0 && data.price <= 1000000 &&
+        isOptionalNonNegativeNumber(data, 'oldPrice') &&
+        data.categoryId is string && isValidId(data.categoryId) &&
+        isOptionalString(data, 'unit', 80) &&
+        isOptionalString(data, 'description', 1000) &&
+        isOptionalString(data, 'origin', 120) &&
+        isOptionalString(data, 'weight', 120) &&
+        isOptionalString(data, 'offerStartDate', 20) &&
+        isOptionalString(data, 'offerEndDate', 20) &&
+        isOptionalStringList(data, 'availableBranches', 10) &&
+        data.isActive is bool &&
+        data.isSpecialOffer is bool &&
+        data.isNew is bool &&
+        isOptionalBool(data, 'needsDetails') &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100000 &&
+        data.createdAt is string && data.createdAt.size() <= 60 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidFlyer(data, docId) {
+      return data.id is string && data.id == docId && isValidId(data.id) &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 300000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.subtitle is string && data.subtitle.size() <= 300 &&
+        (!('categoryId' in data) || (data.categoryId is string && isValidId(data.categoryId))) &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAdminMember(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.role == 'admin' &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    // ==================== /settings/{docId} ====================
+    match /settings/{docId} {
+      // Only the single public storefront status doc can be fetched directly.
+      allow get: if isValidId(docId) && docId == 'store';
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(docId) &&
+        docId == 'store' &&
+        incoming().keys().hasAll([
+          'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
+          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
+          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches', 'updatedAt'
+        ]) &&
+        isValidStoreSettings(incoming()) &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(docId) &&
+        docId == 'store' &&
+        isValidStoreSettings(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
+          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches', 'updatedAt'
+        ]) &&
+        isAdmin();
+
+      allow delete: if false;
+    }
+
+    // ==================== /categories/{categoryId} ====================
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(categoryId) &&
+        incoming().keys().hasAll(['id', 'name', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'name', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        isValidCategory(incoming(), categoryId) &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(categoryId) &&
+        isValidCategory(incoming(), categoryId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sortOrder', 'updatedAt']) &&
+        isAdmin();
+
+      allow delete: if isVerifiedUser() && isValidId(categoryId) && isAdmin();
+    }
+
+    // ==================== /products/{productId} ====================
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(productId) &&
+        incoming().keys().hasAll([
+          'id', 'imageUrl', 'name', 'price', 'categoryId',
+          'isActive', 'isSpecialOffer', 'isNew', 'sortOrder', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'id', 'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
+          'categoryId', 'unit', 'description', 'origin', 'weight',
+          'offerStartDate', 'offerEndDate', 'availableBranches', 'isActive', 'isSpecialOffer',
+          'isNew', 'needsDetails', 'sortOrder', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidProduct(incoming(), productId) &&
+        isAdmin() &&
+        existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
+          'categoryId', 'unit', 'description', 'origin', 'weight',
+          'offerStartDate', 'offerEndDate', 'availableBranches', 'isActive', 'isSpecialOffer',
+          'isNew', 'needsDetails', 'sortOrder', 'updatedAt'
+        ]) &&
+        isAdmin() &&
+        existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
+    }
+
+    // ==================== /flyers/{flyerId} ====================
+    match /flyers/{flyerId} {
+      allow get: if isValidId(flyerId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(flyerId) &&
+        incoming().keys().hasAll(['id', 'imageUrl', 'title', 'subtitle', 'sortOrder', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'imageUrl', 'title', 'subtitle', 'categoryId', 'sortOrder', 'updatedAt']) &&
+        isValidFlyer(incoming(), flyerId) &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(flyerId) &&
+        isValidFlyer(incoming(), flyerId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'imageUrl', 'title', 'subtitle', 'categoryId', 'sortOrder', 'updatedAt'
+        ]) &&
+        isAdmin();
+
+      allow delete: if isVerifiedUser() && isValidId(flyerId) && isAdmin();
+    }
+
+    // ==================== /admins/{uid} ====================
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isAdmin());
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(uid) &&
+        incoming().keys().hasAll(['email', 'role', 'createdAt']) &&
+        incoming().keys().hasOnly(['email', 'role', 'createdAt']) &&
+        isValidAdminMember(incoming()) &&
+        isAdmin();
+
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(uid) && isAdmin();
+    }
+
+    // ==================== /dailyVisits/{dateKey} ====================
+    match /dailyVisits/{dateKey} {
+      // Only verified store admins can inspect traffic counts.
+      allow get: if isValidDateKey(dateKey) && isAdmin();
+      allow list: if isAdmin();
+
+      // Visitors can create today's counter with exactly count == 1.
+      allow create: if isValidDateKey(dateKey) &&
+        incoming().keys().hasAll(['date', 'count', 'updatedAt']) &&
+        incoming().keys().hasOnly(['date', 'count', 'updatedAt']) &&
+        incoming().date is string &&
+        incoming().date == dateKey &&
+        incoming().count is int &&
+        incoming().count == 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      // Visitors can only increment count by exactly +1.
+      allow update: if isValidDateKey(dateKey) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt']) &&
+        incoming().date == existing().date &&
+        incoming().count is int &&
+        existing().count is int &&
+        incoming().count == existing().count + 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,333 @@
+{
+  "entities": {
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Public storefront configuration and live lock/open status for Emran Mall.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Store display name."
+        },
+        "storeSubtitle": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Secondary Latin or campaign subtitle."
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Display currency label such as JD."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Public store customer service phone number."
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Public store address or branch availability note."
+        },
+        "openingHours": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Public store opening hours."
+        },
+        "publicUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Canonical public URL encoded in the store QR code."
+        },
+        "isStoreClosed": {
+          "type": "boolean",
+          "description": "When true, all offers are hidden from customers and the waiting screen is shown."
+        },
+        "closedMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Message shown to visitors while the store is locked."
+        },
+        "branches": {
+          "type": "array",
+          "description": "Optional list of managed mall branch names (max 20 entries)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": [
+        "storeName",
+        "storeSubtitle",
+        "currency",
+        "phone",
+        "address",
+        "openingHours",
+        "publicUrl",
+        "isStoreClosed",
+        "closedMessage",
+        "updatedAt"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Product category shown as tabs on the public catalog.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Zero-based display order index."
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Catalog product or promotional offer item.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 300000
+        },
+        "fallbackKind": {
+          "type": "string",
+          "enum": [
+            "meat",
+            "produce",
+            "dairy",
+            "pantry",
+            "canned",
+            "detergent",
+            "beverage",
+            "sweets",
+            "special",
+            "nuts",
+            "personal",
+            "household"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "price": {
+          "type": "number"
+        },
+        "oldPrice": {
+          "type": "number"
+        },
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "origin": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "weight": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "offerStartDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "offerEndDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "availableBranches": {
+          "type": "array",
+          "description": "Optional bounded list of branch names where this offer is exclusively valid (max 10 entries; omitted or empty means all branches)."
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "isSpecialOffer": {
+          "type": "boolean"
+        },
+        "isNew": {
+          "type": "boolean"
+        },
+        "needsDetails": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "imageUrl",
+        "name",
+        "price",
+        "categoryId",
+        "isActive",
+        "isSpecialOffer",
+        "isNew",
+        "sortOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OfferFlyer": {
+      "title": "OfferFlyer",
+      "description": "Magazine offer flyer page shown in the magazine tab.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sortOrder": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "imageUrl", "title", "subtitle", "sortOrder", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Trusted administrator membership document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "DailyVisit": {
+      "title": "DailyVisit",
+      "description": "Aggregated storefront visit count for a single calendar day (YYYY-MM-DD).",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "count": {
+          "type": "integer",
+          "description": "Total unique daily visits recorded on this date."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["date", "count", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/settings/{docId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Single public settings document at /settings/store storing contact info and live lock status."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Ordered product categories visible when store is open (or always to admins)."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Ordered catalog products and offers visible when store is open (or always to admins)."
+    },
+    "/flyers/{flyerId}": {
+      "schema": { "$ref": "#/entities/OfferFlyer" },
+      "description": "Ordered magazine flyer pages visible when store is open (or always to admins)."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Administrator role records keyed by Firebase Auth UID."
+    },
+    "/dailyVisits/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyVisit" },
+      "description": "Daily visit counters readable only by admins and safely incremented by visitors."
+    }
+  }
+}

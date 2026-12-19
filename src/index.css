@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Alexandria", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --color-brand-red: #c60000;
+  --color-brand-red-dark: #7a0404;
+  --color-brand-burgundy: #3e0202;
+  --color-brand-black: #1e0303;
+  --color-brand-surface: #f0f5fb;
+  --color-brand-border: #dce6f2;
+  --color-brand-green: #4d8b1e;
+  --color-brand-gold: #f4b400;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: #f0f5fb;
+    color: #1e0303;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.emran-hero-gradient {
+  background: radial-gradient(circle at 20% 25%, rgba(215, 0, 0, 0.92) 0%, transparent 55%),
+    radial-gradient(circle at 82% 18%, rgba(244, 180, 0, 0.14) 0%, transparent 40%),
+    linear-gradient(155deg, #c60000 0%, #920303 40%, #520202 74%, #1b0202 100%);
+}
+
+.emran-card-gradient {
+  background: linear-gradient(180deg, #c60000 0%, #7a0404 65%, #380202 100%);
+}
+
+@keyframes emran-snow-fall {
+  0% {
+    transform: translate3d(0, -10px, 0) rotate(0deg);
+  }
+  100% {
+    transform: translate3d(0, 520px, 0) rotate(180deg);
+  }
+}
+
+@keyframes emran-snow-fall-drift {
+  0% {
+    transform: translate3d(0, -10px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(18px, 260px, 0) rotate(120deg);
+  }
+  100% {
+    transform: translate3d(-12px, 540px, 0) rotate(240deg);
+  }
+}
+
+@keyframes emran-snow-twinkle {
+  0%, 100% {
+    transform: scale(1) rotate(0deg);
+    opacity: 0.18;
+  }
+  50% {
+    transform: scale(1.18) rotate(20deg);
+    opacity: 0.42;
+  }
+}
+
+.emran-snow-fall {
+  animation-name: emran-snow-fall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+.emran-snow-fall-drift {
+  animation-name: emran-snow-fall-drift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+.emran-snow-twinkle {
+  animation: emran-snow-twinkle 4.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .emran-snow-fall,
+  .emran-snow-fall-drift,
+  .emran-snow-twinkle {
+    animation: none !important;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #qr-print-area,
+  #qr-print-area * {
+    visibility: visible;
+  }
+  #qr-print-area {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: #ffffff !important;
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 40px;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .print-hide {
+    display: none !important;
+  }
+}
