@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
-  Search,
   X,
   QrCode,
   Phone,
@@ -20,34 +19,46 @@ import {
   Unlock,
   Sparkles,
   Snowflake,
+  SlidersHorizontal,
+  Heart,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   ActiveView,
+  AdminTab,
   Category,
+  ImageSearchAnalysis,
   OfferFlyer,
   Product,
+  SearchChannel,
+  SellingMethod,
   SortOption,
   StoreSettings,
 } from './types';
 import { DEFAULT_CATEGORIES, INITIAL_PRODUCTS, OFFER_FLYERS } from './data/seed';
+import { REVIEWED_PRODUCT_SELLING_METHODS } from './data/sellingMethodsSeed';
 import {
   collectKnownBranches,
   getProductStatus,
   getTodayISO,
   isAdminSessionUnlocked,
+  isAllowedCategoryWhenClosed,
   loadCategories,
   loadFlyers,
   loadProducts,
   loadSettings,
   normalizeBranchList,
+  normalizeSavedCountLabel,
+  normalizeSavedCountLabels,
   saveCategories,
   saveFlyers,
   saveProducts,
   saveSettings,
   setAdminSessionUnlocked,
 } from './utils/storage';
-import { formatOfferWindowArabic } from './utils/offerTimer';
+import { formatOfferWindowArabic, getOfferCountdownSnapshot } from './utils/offerTimer';
 import { OfferCountdown } from './components/OfferCountdown';
+import { ButtonSnowOverlay, WinterSnowButton } from './components/WinterSnowButton';
 import { auth, googleProvider, OWNER_EMAIL } from './lib/firebase';
 import {
   deleteCategoryCloud,
@@ -62,11 +73,47 @@ import {
   saveStoreSettingsCloud,
   subscribeCategories,
   subscribeFlyers,
+  subscribeLimitedCategoriesWhenClosed,
+  subscribeLimitedProductsWhenClosed,
   subscribeProducts,
   subscribeStoreSettings,
   syncFullCatalogToCloud,
+  updateProductSellingMethodsBatchCloud,
   recordDailyVisit,
+  recordProductSearchSelection,
+  recordSearchChannelUsage,
+  recordSearchQueryStat,
 } from './lib/storeSync';
+import {
+  EMPTY_SEARCH_FILTERS,
+  extractAvailableBrands,
+  getShoppingItemQuantity,
+  hasActiveSmartFilters,
+  loadFavoriteIds,
+  loadShoppingList,
+  matchesSmartFilters,
+  normalizeArabic,
+  parseNaturalLanguageQuery,
+  rankSearchResults,
+  resolveItemSellingMethod,
+  saveFavoriteIds,
+  saveShoppingList,
+  suggestAlternatives,
+  type RankedProductMatch,
+  type SearchFilterState,
+  type ShoppingListItem,
+} from './utils/smartSearch';
+import {
+  coerceQuantityForMethod,
+  formatCartQuantityDisplay,
+  getDefaultQuantityForMethod,
+  getEffectiveSellingUnitCount,
+  getEffectiveUnitPrice,
+  isBundleCountApplicable,
+  isValidSellingMethod,
+  normalizePriceBaseGrams,
+  normalizeSellingUnitCountLabel,
+} from './utils/sellingMethod';
 import { Navbar } from './components/Navbar';
 import { ProductCard } from './components/ProductCard';
 import { ProductDetailModal } from './components/ProductDetailModal';
@@ -76,6 +123,8 @@ import { QRCodePanel } from './components/QRCodePanel';
 import { AdminAuthGate } from './components/AdminAuthGate';
 import { AdminDashboard } from './components/AdminDashboard';
 import { SnowOverlay } from './components/SnowOverlay';
+import { SmartSearchBar } from './components/SmartSearchBar';
+import { SmartAssistantWidget } from './components/SmartAssistantWidget';
 
 const HERO_IMAGE = '/src/assets/images/hero_emran_mall_banner_1797618845741.jpg';
 const LEGACY_REMOVED_IDS = new Set([
@@ -100,6 +149,14 @@ export default function App() {
   const [isConnectingCloud, setIsConnectingCloud] = useState(false);
   const [cloudAuthError, setCloudAuthError] = useState<string | null>(null);
   const [isSessionUnlocked, setIsSessionUnlocked] = useState<boolean>(() => isAdminSessionUnlocked());
+  const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
+  const [closedModeCategories, setClosedModeCategories] = useState<Category[]>([]);
+  const [closedModeProducts, setClosedModeProducts] = useState<Product[]>([]);
+  const [closedCloudSynced, setClosedCloudSynced] = useState(false);
+  const [requestedAdminTab, setRequestedAdminTab] = useState<{
+    tab: AdminTab;
+    nonce: number;
+  } | null>(null);
 
   const cloudCategoryIdsRef = useRef<Set<string>>(new Set());
   const cloudProductIdsRef = useRef<Set<string>>(new Set());
@@ -112,6 +169,16 @@ export default function App() {
       firebaseUser.email?.toLowerCase() === OWNER_EMAIL
   );
   const isAdminUnlocked = isSessionUnlocked;
+
+  const offerSnapshot = useMemo(
+    () => getOfferCountdownSnapshot(settings.offerStartAt, settings.offerEndAt, countdownNowMs),
+    [settings.offerStartAt, settings.offerEndAt, countdownNowMs]
+  );
+  const isOfferCountdownEnded = offerSnapshot.phase === 'ended';
+  const isStoreClosed = Boolean(settings.isStoreClosed);
+  const isStoreEffectivelyClosed = isStoreClosed || isOfferCountdownEnded;
+  const closedMessage = settings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض';
+  const isClosedLimitedModeForCustomer = isStoreEffectivelyClosed && !isAdminUnlocked;
 
   const [activeView, setActiveView] = useState<ActiveView>('storefront');
   const [storeTab, setStoreTab] = useState<'magazine' | 'products'>('magazine');
@@ -127,6 +194,17 @@ export default function App() {
   const [sortOption, setSortOption] = useState<SortOption>('manual');
   const [onlySpecial, setOnlySpecial] = useState(false);
   const [selectedBranchFilter, setSelectedBranchFilter] = useState<string>('all');
+  const [smartFilters, setSmartFilters] = useState<SearchFilterState>(EMPTY_SEARCH_FILTERS);
+  const [showSmartFilters, setShowSmartFilters] = useState(false);
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() => loadFavoriteIds());
+  const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>(() => loadShoppingList());
+  const [isImageSearchOpen, setIsImageSearchOpen] = useState(false);
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [lastImageSearch, setLastImageSearch] = useState<{
+    analysis: ImageSearchAnalysis;
+    matches: RankedProductMatch[];
+  } | null>(null);
+  const categoryRailRef = useRef<HTMLDivElement | null>(null);
 
   // Owner-only storefront reorder mode state
   const [isReorderMode, setIsReorderMode] = useState(false);
@@ -151,6 +229,125 @@ export default function App() {
     const timer = window.setTimeout(() => setToast(null), 3200);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // Keep latest navigation & overlay state available to the mobile back-button handler
+  const navStateRef = useRef({
+    activeView,
+    storeTab,
+    selectedCategoryId,
+    isClosedLimitedModeForCustomer,
+    isQrModalOpen,
+    isImageSearchOpen,
+    isAssistantOpen,
+    selectedProduct,
+    quickEditProduct,
+    activeFlyerIndex,
+    editingFlyerIndex,
+  });
+  navStateRef.current = {
+    activeView,
+    storeTab,
+    selectedCategoryId,
+    isClosedLimitedModeForCustomer,
+    isQrModalOpen,
+    isImageSearchOpen,
+    isAssistantOpen,
+    selectedProduct,
+    quickEditProduct,
+    activeFlyerIndex,
+    editingFlyerIndex,
+  };
+
+  const hasBackGuardRef = useRef(false);
+  const isHandlingPopRef = useRef(false);
+  const prevNavDepthRef = useRef(0);
+
+  // Seed history guard on mount and intercept phone/browser Back button
+  useEffect(() => {
+    try {
+      if (!hasBackGuardRef.current) {
+        window.history.replaceState({ emranGuard: true }, '');
+        window.history.pushState({ emranGuard: false, emranStep: true }, '');
+        hasBackGuardRef.current = true;
+      }
+    } catch {
+      // ignore restricted history environments
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      isHandlingPopRef.current = true;
+      const s = navStateRef.current;
+
+      if (s.editingFlyerIndex !== null) {
+        setEditingFlyerIndex(null);
+      } else if (s.quickEditProduct !== null) {
+        setQuickEditProduct(null);
+      } else if (s.isImageSearchOpen) {
+        setIsImageSearchOpen(false);
+      } else if (s.isAssistantOpen) {
+        setIsAssistantOpen(false);
+      } else if (s.isQrModalOpen) {
+        setIsQrModalOpen(false);
+      } else if (s.activeFlyerIndex !== null) {
+        setActiveFlyerIndex(null);
+      } else if (s.selectedProduct !== null) {
+        setSelectedProduct(null);
+      } else if (s.activeView === 'admin') {
+        setActiveView('storefront');
+        setStoreTab(s.isClosedLimitedModeForCustomer ? 'products' : 'magazine');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (s.storeTab === 'products' && s.selectedCategoryId !== 'all') {
+        setSelectedCategoryId('all');
+      } else if (s.storeTab === 'products' && !s.isClosedLimitedModeForCustomer) {
+        setStoreTab('magazine');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        // Already at home — keep the user inside the site and scroll cleanly to top
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+
+      // Re-arm the root guard entry whenever Back reaches it so the site never exits
+      if (!event.state || event.state.emranGuard) {
+        try {
+          window.history.pushState({ emranGuard: false, emranStep: true }, '');
+        } catch {
+          // ignore restricted history environments
+        }
+      }
+
+      window.setTimeout(() => {
+        isHandlingPopRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Push a history step on forward navigation (products tab, category, admin, or any modal)
+  const navDepth =
+    (activeView === 'admin' ? 1 : 0) +
+    (activeView === 'storefront' && storeTab === 'products' ? 1 : 0) +
+    (activeView === 'storefront' && storeTab === 'products' && selectedCategoryId !== 'all' ? 1 : 0) +
+    (selectedProduct !== null ? 1 : 0) +
+    (activeFlyerIndex !== null ? 1 : 0) +
+    (isQrModalOpen ? 1 : 0) +
+    (isImageSearchOpen ? 1 : 0) +
+    (isAssistantOpen ? 1 : 0) +
+    (quickEditProduct !== null ? 1 : 0) +
+    (editingFlyerIndex !== null ? 1 : 0);
+
+  useEffect(() => {
+    if (!hasBackGuardRef.current) return;
+    if (navDepth > prevNavDepthRef.current && !isHandlingPopRef.current) {
+      try {
+        window.history.pushState({ emranGuard: false, emranStep: true, depth: navDepth }, '');
+      } catch {
+        // ignore restricted history environments
+      }
+    }
+    prevNavDepthRef.current = navDepth;
+  }, [navDepth]);
 
   // Track Firebase Auth readiness for owner verification
   useEffect(() => {
@@ -184,48 +381,116 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Real-time catalog subscriptions (paused for non-admin visitors while locked)
-  const shouldSubscribeCatalog = settingsSynced && (!settings.isStoreClosed || isCloudAdmin);
+  // Automatically transition storefront to closed mode the instant the offer countdown finishes
   useEffect(() => {
-    if (!shouldSubscribeCatalog) return;
+    const snap = getOfferCountdownSnapshot(settings.offerStartAt, settings.offerEndAt);
+    if (snap.phase === 'unscheduled' || snap.phase === 'ended') {
+      setCountdownNowMs(Date.now());
+      return;
+    }
+    const nextDelay =
+      snap.remainingMs <= 60_000
+        ? 1000
+        : Math.min(15_000, Math.max(1000, snap.remainingMs - 55_000));
+    const timer = window.setTimeout(() => {
+      setCountdownNowMs(Date.now());
+    }, nextDelay);
+    const syncClock = () => {
+      if (!document.hidden) setCountdownNowMs(Date.now());
+    };
+    window.addEventListener('focus', syncClock);
+    document.addEventListener('visibilitychange', syncClock);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', syncClock);
+      document.removeEventListener('visibilitychange', syncClock);
+    };
+  }, [settings.offerStartAt, settings.offerEndAt, countdownNowMs]);
 
-    const unsubCategories = subscribeCategories((cloudCategories) => {
-      cloudCategoryIdsRef.current = new Set(cloudCategories.map((c) => c.id));
-      if (cloudCategories.length > 0) {
-        const specialDef = DEFAULT_CATEGORIES.find((c) => c.id === 'cat-special');
-        const hasSpecial =
-          !specialDef ||
-          cloudCategories.some(
-            (c) => c.id === specialDef.id || c.name.trim() === specialDef.name.trim()
-          );
-        const merged = hasSpecial || !specialDef ? cloudCategories : [specialDef, ...cloudCategories];
-        setCategories(merged);
-        saveCategories(merged);
-      }
-    });
+  // Real-time catalog subscriptions:
+  // - Open store or Cloud Admin: full catalog + magazine flyers
+  // - Closed store for public visitors: ONLY Special Offers & Vegetables & Fruits (flyers stay unsubscribed)
+  const shouldSubscribeFullCatalog = settingsSynced && (!settings.isStoreClosed || isCloudAdmin);
+  useEffect(() => {
+    if (!settingsSynced) return;
 
-    const unsubProducts = subscribeProducts((cloudProducts) => {
-      cloudProductIdsRef.current = new Set(cloudProducts.map((p) => p.id));
-      if (cloudProducts.length > 0) {
-        setProducts(cloudProducts);
-        saveProducts(cloudProducts);
-      }
-    });
+    if (shouldSubscribeFullCatalog) {
+      setClosedCloudSynced(false);
+      const unsubCategories = subscribeCategories((cloudCategories) => {
+        cloudCategoryIdsRef.current = new Set(cloudCategories.map((c) => c.id));
+        if (cloudCategories.length > 0) {
+          const specialDef = DEFAULT_CATEGORIES.find((c) => c.id === 'cat-special');
+          const hasSpecial =
+            !specialDef ||
+            cloudCategories.some(
+              (c) => c.id === specialDef.id || c.name.trim() === specialDef.name.trim()
+            );
+          const merged = hasSpecial || !specialDef ? cloudCategories : [specialDef, ...cloudCategories];
+          setCategories(merged);
+          saveCategories(merged);
+        }
+      });
 
-    const unsubFlyers = subscribeFlyers((cloudFlyers) => {
-      cloudFlyerIdsRef.current = new Set(cloudFlyers.map((f) => f.id));
-      if (cloudFlyers.length > 0) {
-        setFlyers(cloudFlyers);
-        saveFlyers(cloudFlyers);
+      const unsubProducts = subscribeProducts((cloudProducts) => {
+        cloudProductIdsRef.current = new Set(cloudProducts.map((p) => p.id));
+        if (cloudProducts.length > 0) {
+          setProducts(cloudProducts);
+          saveProducts(cloudProducts);
+        }
+      });
+
+      const unsubFlyers = subscribeFlyers((cloudFlyers) => {
+        cloudFlyerIdsRef.current = new Set(cloudFlyers.map((f) => f.id));
+        if (cloudFlyers.length > 0) {
+          setFlyers(cloudFlyers);
+          saveFlyers(cloudFlyers);
+        }
+      });
+
+      return () => {
+        unsubCategories();
+        unsubProducts();
+        unsubFlyers();
+      };
+    }
+
+    // Store is locked in Firestore and viewer is not Google-authenticated Cloud Admin:
+    // subscribe ONLY to Special Offers & Vegetables & Fruits without overwriting local full backup.
+    let catsLoaded = false;
+    let prodsLoaded = false;
+    const markSynced = () => {
+      if (catsLoaded && prodsLoaded) setClosedCloudSynced(true);
+    };
+
+    const unsubLimitedCats = subscribeLimitedCategoriesWhenClosed(
+      (cloudCats) => {
+        catsLoaded = true;
+        setClosedModeCategories(cloudCats);
+        markSynced();
+      },
+      () => {
+        catsLoaded = true;
+        markSynced();
       }
-    });
+    );
+
+    const unsubLimitedProds = subscribeLimitedProductsWhenClosed(
+      (cloudProds) => {
+        prodsLoaded = true;
+        setClosedModeProducts(cloudProds);
+        markSynced();
+      },
+      () => {
+        prodsLoaded = true;
+        markSynced();
+      }
+    );
 
     return () => {
-      unsubCategories();
-      unsubProducts();
-      unsubFlyers();
+      unsubLimitedCats();
+      unsubLimitedProds();
     };
-  }, [shouldSubscribeCatalog]);
+  }, [settingsSynced, shouldSubscribeFullCatalog]);
 
   // Keyboard navigation for the full-screen posters lightbox
   useEffect(() => {
@@ -299,15 +564,88 @@ export default function App() {
     [isCloudAdmin, notify]
   );
 
+  const allowedClosedCategories = useMemo(
+    () => categories.filter((c) => isAllowedCategoryWhenClosed(c)),
+    [categories]
+  );
+
+  const displayCategories = useMemo(() => {
+    if (!isClosedLimitedModeForCustomer) return categories;
+    if (isStoreClosed && !isCloudAdmin && closedCloudSynced) {
+      return closedModeCategories.length > 0 ? closedModeCategories : allowedClosedCategories;
+    }
+    return allowedClosedCategories;
+  }, [
+    isClosedLimitedModeForCustomer,
+    categories,
+    isStoreClosed,
+    isCloudAdmin,
+    closedCloudSynced,
+    closedModeCategories,
+    allowedClosedCategories,
+  ]);
+
+  const allowedClosedCategoryIdSet = useMemo(
+    () => new Set(displayCategories.map((c) => c.id)),
+    [displayCategories]
+  );
+
   const categoryMap = useMemo(() => {
     const map = new Map<string, string>();
-    categories.forEach((c) => map.set(c.id, c.name));
+    displayCategories.forEach((c) => map.set(c.id, c.name));
     return map;
-  }, [categories]);
+  }, [displayCategories]);
+
+  const sourceProductsForCustomer = useMemo(() => {
+    if (isClosedLimitedModeForCustomer && isStoreClosed && !isCloudAdmin && closedCloudSynced) {
+      return closedModeProducts;
+    }
+    return products;
+  }, [
+    isClosedLimitedModeForCustomer,
+    isStoreClosed,
+    isCloudAdmin,
+    closedCloudSynced,
+    closedModeProducts,
+    products,
+  ]);
 
   const knownBranches = useMemo(
-    () => collectKnownBranches(settings.branches, products),
-    [settings.branches, products]
+    () => collectKnownBranches(settings.branches, sourceProductsForCustomer),
+    [settings.branches, sourceProductsForCustomer]
+  );
+
+  const savedCountLabels = useMemo(
+    () => normalizeSavedCountLabels(settings.savedCountLabels, 30),
+    [settings.savedCountLabels]
+  );
+
+  const handleSaveCountLabel = useCallback(
+    (rawLabel: string) => {
+      const cleaned = normalizeSavedCountLabel(rawLabel);
+      if (!cleaned) return;
+      const current = normalizeSavedCountLabels(settings.savedCountLabels, 30);
+      if (current.includes(cleaned)) return;
+      const nextLabels = normalizeSavedCountLabels([cleaned, ...current], 30);
+      commitSettings({ ...settings, savedCountLabels: nextLabels });
+    },
+    [settings, commitSettings]
+  );
+
+  const handleRemoveSavedCountLabel = useCallback(
+    (labelToRemove: string) => {
+      const current = normalizeSavedCountLabels(settings.savedCountLabels, 30);
+      const nextLabels = current.filter((l) => l !== labelToRemove);
+      if (nextLabels.length === current.length) return;
+      commitSettings(
+        {
+          ...settings,
+          savedCountLabels: nextLabels.length > 0 ? nextLabels : undefined,
+        },
+        `تم حذف «${labelToRemove}» من العبارات المحفوظة.`
+      );
+    },
+    [settings, commitSettings]
   );
 
   const offerWindowText = useMemo(
@@ -315,10 +653,31 @@ export default function App() {
     [settings.offerStartAt, settings.offerEndAt]
   );
 
-  // Customer-facing visible products (auto-hides inactive, expired & upcoming offers)
+  // Customer-facing visible products (auto-hides inactive, expired, upcoming, and — when closed — anything outside Special Offers & Produce)
   const visibleProducts = useMemo(() => {
-    return products.filter((p) => getProductStatus(p) === 'active');
-  }, [products]);
+    return sourceProductsForCustomer.filter((p) => {
+      if (getProductStatus(p) !== 'active') return false;
+      if (isClosedLimitedModeForCustomer) {
+        return allowedClosedCategoryIdSet.has(p.categoryId);
+      }
+      return true;
+    });
+  }, [sourceProductsForCustomer, isClosedLimitedModeForCustomer, allowedClosedCategoryIdSet]);
+
+  // Ensure customers in closed mode are immediately scoped to Products (no Magazine/hidden category/hidden modal)
+  useEffect(() => {
+    if (!isClosedLimitedModeForCustomer) return;
+    setStoreTab('products');
+    setActiveFlyerIndex(null);
+    setLastImageSearch(null);
+    setOnlySpecial(false);
+    if (selectedCategoryId !== 'all' && !allowedClosedCategoryIdSet.has(selectedCategoryId)) {
+      setSelectedCategoryId('all');
+    }
+    if (selectedProduct && !allowedClosedCategoryIdSet.has(selectedProduct.categoryId)) {
+      setSelectedProduct(null);
+    }
+  }, [isClosedLimitedModeForCustomer, allowedClosedCategoryIdSet, selectedCategoryId, selectedProduct]);
 
   const matchesBranchFilter = useCallback(
     (p: Product) => {
@@ -331,40 +690,416 @@ export default function App() {
     [selectedBranchFilter]
   );
 
-  const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = visibleProducts.filter((p) => {
+  const favoriteIdSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+  const availableBrands = useMemo(
+    () => extractAvailableBrands(visibleProducts),
+    [visibleProducts]
+  );
+
+  const parsedSearchQuery = useMemo(
+    () => parseNaturalLanguageQuery(searchQuery, displayCategories),
+    [searchQuery, displayCategories]
+  );
+
+  const effectiveFilters: SearchFilterState = useMemo(
+    () => ({
+      ...smartFilters,
+      minPrice:
+        smartFilters.minPrice ||
+        (parsedSearchQuery.minPrice !== undefined ? String(parsedSearchQuery.minPrice) : ''),
+      maxPrice:
+        smartFilters.maxPrice ||
+        (parsedSearchQuery.maxPrice !== undefined ? String(parsedSearchQuery.maxPrice) : ''),
+      onlyDiscounted: smartFilters.onlyDiscounted || Boolean(parsedSearchQuery.onlyDiscounted),
+      onlyNew: smartFilters.onlyNew || Boolean(parsedSearchQuery.onlyNew),
+    }),
+    [smartFilters, parsedSearchQuery]
+  );
+
+  const effectiveOnlySpecial = onlySpecial || Boolean(parsedSearchQuery.onlySpecial);
+  const effectiveSortOption: SortOption =
+    sortOption !== 'manual' ? sortOption : parsedSearchQuery.sortOverride ?? 'manual';
+
+  const smartSearchRanked = useMemo(() => {
+    const base = visibleProducts.filter((p) => {
       if (selectedCategoryId !== 'all' && p.categoryId !== selectedCategoryId) return false;
-      if (onlySpecial && !p.isSpecialOffer) return false;
+      if (effectiveOnlySpecial && !p.isSpecialOffer) return false;
       if (!matchesBranchFilter(p)) return false;
-      if (q) {
-        const catName = categoryMap.get(p.categoryId) || '';
-        const branchText = (p.availableBranches ?? []).join(' ');
-        const match =
-          p.name.toLowerCase().includes(q) ||
-          catName.toLowerCase().includes(q) ||
-          branchText.toLowerCase().includes(q) ||
-          (p.description || '').toLowerCase().includes(q);
-        if (!match) return false;
-      }
+      if (!matchesSmartFilters(p, effectiveFilters, favoriteIdSet)) return false;
       return true;
     });
 
-    if (sortOption === 'manual') {
+    const isSearching = Boolean(searchQuery.trim());
+    if (!isSearching) {
+      return base.map((product) => ({
+        product,
+        score: 0,
+        matchPercent: 100,
+        reason: '',
+      }));
+    }
+
+    return rankSearchResults(base, parsedSearchQuery.cleanQuery, categoryMap, {
+      suggestedCategoryId: parsedSearchQuery.suggestedCategoryId,
+    });
+  }, [
+    visibleProducts,
+    selectedCategoryId,
+    effectiveOnlySpecial,
+    matchesBranchFilter,
+    effectiveFilters,
+    favoriteIdSet,
+    searchQuery,
+    parsedSearchQuery,
+    categoryMap,
+  ]);
+
+  const filteredProducts = useMemo(() => {
+    const list = smartSearchRanked.map((m) => m.product);
+    if (effectiveSortOption === 'manual') {
       return list;
     }
 
     return [...list].sort((a, b) => {
-      if (sortOption === 'price-asc') {
+      if (effectiveSortOption === 'price-asc') {
         if (a.price <= 0 && b.price > 0) return 1;
         if (b.price <= 0 && a.price > 0) return -1;
         return a.price - b.price;
       }
-      if (sortOption === 'price-desc') return b.price - a.price;
-      if (sortOption === 'name') return a.name.localeCompare(b.name, 'ar');
+      if (effectiveSortOption === 'price-desc') return b.price - a.price;
+      if (effectiveSortOption === 'name') return a.name.localeCompare(b.name, 'ar');
       return b.createdAt.localeCompare(a.createdAt);
     });
-  }, [visibleProducts, selectedCategoryId, onlySpecial, matchesBranchFilter, searchQuery, sortOption, categoryMap]);
+  }, [smartSearchRanked, effectiveSortOption]);
+
+  const matchMetaMap = useMemo(() => {
+    const map = new Map<string, RankedProductMatch>();
+    smartSearchRanked.forEach((m) => map.set(m.product.id, m));
+    return map;
+  }, [smartSearchRanked]);
+
+  const alternativeMatches = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q && !hasActiveSmartFilters(smartFilters)) return [];
+    if (filteredProducts.length > 3) return [];
+    const exclude = new Set(filteredProducts.map((p) => p.id));
+    return suggestAlternatives(
+      visibleProducts,
+      parsedSearchQuery.cleanQuery || q,
+      categoryMap,
+      displayCategories,
+      {
+        excludeIds: exclude,
+        suggestedCategoryId: parsedSearchQuery.suggestedCategoryId,
+        limit: filteredProducts.length === 0 ? 8 : 4,
+      }
+    );
+  }, [
+    searchQuery,
+    smartFilters,
+    filteredProducts,
+    visibleProducts,
+    parsedSearchQuery,
+    categoryMap,
+    displayCategories,
+  ]);
+
+  const selectedProductRelated = useMemo(() => {
+    if (!selectedProduct) return [];
+    return suggestAlternatives(visibleProducts, selectedProduct.name, categoryMap, displayCategories, {
+      seedProduct: selectedProduct,
+      limit: 4,
+    });
+  }, [selectedProduct, visibleProducts, categoryMap, displayCategories]);
+
+  const activeFilterCount = useMemo(() => {
+    let c = 0;
+    if (smartFilters.minPrice.trim()) c += 1;
+    if (smartFilters.maxPrice.trim()) c += 1;
+    if (smartFilters.brand !== 'all') c += 1;
+    if (smartFilters.onlyDiscounted) c += 1;
+    if (smartFilters.onlyNew) c += 1;
+    if (smartFilters.onlyAvailablePriced) c += 1;
+    if (smartFilters.onlyFavorites) c += 1;
+    if (onlySpecial) c += 1;
+    if (selectedBranchFilter !== 'all') c += 1;
+    return c;
+  }, [smartFilters, onlySpecial, selectedBranchFilter]);
+
+  const handleToggleFavorite = useCallback(
+    (productId: string) => {
+      setFavoriteIds((prev) => {
+        const exists = prev.includes(productId);
+        const next = exists ? prev.filter((id) => id !== productId) : [productId, ...prev];
+        saveFavoriteIds(next);
+        notify(exists ? 'تمت الإزالة من المفضلة.' : 'تمت إضافة المنتج إلى المفضلة.');
+        return next;
+      });
+    },
+    [notify]
+  );
+
+  const handleAddToShoppingList = useCallback(
+    (entry: {
+      label: string;
+      product?: Product;
+      quantity?: number;
+      sellingMethod?: SellingMethod;
+      customSellingUnit?: string;
+    }) => {
+      const cleanLabel = entry.label.trim().slice(0, 120);
+      if (!cleanLabel) return;
+      const resolvedMethod: SellingMethod = isValidSellingMethod(entry.product?.sellingMethod)
+        ? entry.product.sellingMethod
+        : isValidSellingMethod(entry.sellingMethod)
+          ? entry.sellingMethod
+          : 'piece';
+      const resolvedCustomUnit =
+        resolvedMethod === 'other'
+          ? (entry.product?.customSellingUnit ?? entry.customSellingUnit)?.trim() || undefined
+          : undefined;
+      const resolvedPriceBaseGrams =
+        resolvedMethod === 'kg'
+          ? normalizePriceBaseGrams(entry.product?.priceBaseGrams)
+          : undefined;
+      const resolvedUnitCount = entry.product
+        ? getEffectiveSellingUnitCount(entry.product)
+        : undefined;
+      const resolvedUnitCountLabel =
+        entry.product && isBundleCountApplicable(resolvedMethod)
+          ? normalizeSellingUnitCountLabel(entry.product.sellingUnitCountLabel)
+          : undefined;
+      const resolvedHidden = Boolean(entry.product?.hideSellingMethodFromCustomer);
+      const effectivePrice = entry.product
+        ? getEffectiveUnitPrice(entry.product.price, resolvedMethod, resolvedPriceBaseGrams)
+        : undefined;
+      const defaultQty = getDefaultQuantityForMethod(resolvedMethod, resolvedPriceBaseGrams);
+      const addedQty = coerceQuantityForMethod(
+        entry.quantity ?? defaultQty,
+        resolvedMethod,
+        resolvedPriceBaseGrams
+      );
+
+      setShoppingList((prev) => {
+        const existingIndex = prev.findIndex(
+          (i) =>
+            (entry.product && i.productId === entry.product.id) ||
+            normalizeArabic(i.label) === normalizeArabic(cleanLabel)
+        );
+        if (existingIndex !== -1) {
+          const existing = prev[existingIndex];
+          const itemMethod = isValidSellingMethod(entry.product?.sellingMethod)
+            ? entry.product.sellingMethod
+            : isValidSellingMethod(entry.sellingMethod)
+              ? entry.sellingMethod
+              : isValidSellingMethod(existing.sellingMethod)
+                ? existing.sellingMethod
+                : 'piece';
+          const itemCustomUnit =
+            itemMethod === 'other'
+              ? (entry.product?.customSellingUnit ??
+                  entry.customSellingUnit ??
+                  existing.customSellingUnit)?.trim() || undefined
+              : undefined;
+          const itemBaseGrams =
+            itemMethod === 'kg'
+              ? normalizePriceBaseGrams(entry.product?.priceBaseGrams ?? existing.priceBaseGrams)
+              : undefined;
+          const itemUnitCount = getEffectiveSellingUnitCount({
+            sellingUnitCount: entry.product?.sellingUnitCount ?? existing.sellingUnitCount,
+            sellingMethod: itemMethod,
+            unit: entry.product?.unit ?? existing.unit,
+          });
+          const itemUnitCountLabel = isBundleCountApplicable(itemMethod)
+            ? normalizeSellingUnitCountLabel(
+                entry.product?.sellingUnitCountLabel ?? existing.sellingUnitCountLabel
+              )
+            : undefined;
+          const itemHidden = Boolean(
+            entry.product?.hideSellingMethodFromCustomer ?? existing.hideSellingMethodFromCustomer
+          );
+          const itemEffectivePrice = entry.product
+            ? getEffectiveUnitPrice(entry.product.price, itemMethod, itemBaseGrams)
+            : existing.price;
+          const nextQty = coerceQuantityForMethod(
+            Math.round((getShoppingItemQuantity(existing, itemMethod, itemBaseGrams) + addedQty) * 1000) /
+              1000,
+            itemMethod,
+            itemBaseGrams
+          );
+          const updated: ShoppingListItem = {
+            ...existing,
+            quantity: nextQty,
+            price: itemEffectivePrice,
+            unit: entry.product?.unit ?? existing.unit,
+            packageWeight: entry.product?.weight ?? existing.packageWeight,
+            sellingMethod: itemMethod,
+            customSellingUnit: itemCustomUnit,
+            hideSellingMethodFromCustomer: itemHidden || undefined,
+            priceBaseGrams: itemBaseGrams,
+            sellingUnitCount: itemUnitCount,
+            sellingUnitCountLabel: itemUnitCountLabel,
+            imageUrl: entry.product?.imageUrl ?? existing.imageUrl,
+            fallbackKind: entry.product?.fallbackKind ?? existing.fallbackKind,
+            checked: false,
+          };
+          const next = [...prev];
+          next[existingIndex] = updated;
+          saveShoppingList(next);
+          const qtyNotify = formatCartQuantityDisplay(
+            nextQty,
+            itemMethod,
+            itemCustomUnit,
+            itemUnitCount,
+            itemHidden,
+            itemUnitCountLabel
+          );
+          notify(`تم تحديث كمية «${cleanLabel}» في قائمة المشتريات إلى ${qtyNotify}.`);
+          return next;
+        }
+        const next: ShoppingListItem[] = [
+          {
+            id: `sl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            label: cleanLabel,
+            productId: entry.product?.id,
+            price: effectivePrice,
+            unit: entry.product?.unit,
+            packageWeight: entry.product?.weight,
+            sellingMethod: resolvedMethod,
+            customSellingUnit: resolvedCustomUnit,
+            hideSellingMethodFromCustomer: resolvedHidden || undefined,
+            priceBaseGrams: resolvedPriceBaseGrams,
+            sellingUnitCount: resolvedUnitCount,
+            sellingUnitCountLabel: resolvedUnitCountLabel,
+            quantity: addedQty,
+            imageUrl: entry.product?.imageUrl,
+            fallbackKind: entry.product?.fallbackKind,
+            checked: false,
+            addedAt: new Date().toISOString(),
+          },
+          ...prev,
+        ];
+        saveShoppingList(next);
+        const qtyLabel = formatCartQuantityDisplay(
+          addedQty,
+          resolvedMethod,
+          resolvedCustomUnit,
+          resolvedUnitCount,
+          resolvedHidden,
+          resolvedUnitCountLabel
+        );
+        notify(`تمت إضافة «${cleanLabel}» (${qtyLabel}) لقائمة المشتريات.`);
+        return next;
+      });
+    },
+    [notify]
+  );
+
+  const handleUpdateShoppingQuantity = useCallback(
+    (id: string, quantity: number) => {
+      setShoppingList((prev) => {
+        const next = prev.map((it) => {
+          if (it.id !== id) return it;
+          const linked = it.productId ? products.find((p) => p.id === it.productId) : undefined;
+          const {
+            sellingMethod,
+            priceBaseGrams,
+            sellingUnitCount,
+            sellingUnitCountLabel,
+            hideSellingMethodFromCustomer,
+          } = resolveItemSellingMethod(it, linked);
+          const cleanQty = coerceQuantityForMethod(quantity, sellingMethod, priceBaseGrams);
+          return {
+            ...it,
+            quantity: cleanQty,
+            price:
+              linked && linked.price > 0
+                ? getEffectiveUnitPrice(linked.price, sellingMethod, priceBaseGrams)
+                : it.price,
+            sellingMethod,
+            customSellingUnit:
+              sellingMethod === 'other'
+                ? linked?.customSellingUnit ?? it.customSellingUnit
+                : undefined,
+            hideSellingMethodFromCustomer: hideSellingMethodFromCustomer || undefined,
+            priceBaseGrams,
+            sellingUnitCount,
+            sellingUnitCountLabel,
+            packageWeight: linked?.weight ?? it.packageWeight,
+          };
+        });
+        saveShoppingList(next);
+        return next;
+      });
+    },
+    [products]
+  );
+
+  const handleToggleShoppingItem = useCallback((id: string) => {
+    setShoppingList((prev) => {
+      const next = prev.map((it) => (it.id === id ? { ...it, checked: !it.checked } : it));
+      saveShoppingList(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemoveShoppingItem = useCallback((id: string) => {
+    setShoppingList((prev) => {
+      const next = prev.filter((it) => it.id !== id);
+      saveShoppingList(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearShoppingList = useCallback(() => {
+    saveShoppingList([]);
+    setShoppingList([]);
+    notify('تم مسح قائمة التسوق.');
+  }, [notify]);
+
+  const handleRecordChannel = useCallback(
+    (channel: SearchChannel) => {
+      if (isSessionUnlocked || isCloudAdmin) return;
+      void recordSearchChannelUsage(getTodayISO(), channel);
+    },
+    [isSessionUnlocked, isCloudAdmin]
+  );
+
+  const handleOpenProductFromSearch = useCallback(
+    (product: Product, fromSearch = false) => {
+      setSelectedProduct(product);
+      if (fromSearch && !isSessionUnlocked && !isCloudAdmin) {
+        void recordProductSearchSelection(product);
+      }
+    },
+    [isSessionUnlocked, isCloudAdmin]
+  );
+
+  const handleSubmitSmartSearch = useCallback(
+    (rawQuery: string, channel: SearchChannel) => {
+      const q = rawQuery.trim();
+      if (q.length < 2) return;
+      const parsed = parseNaturalLanguageQuery(q, categories);
+      const hits = rankSearchResults(visibleProducts, parsed.cleanQuery, categoryMap, {
+        suggestedCategoryId: parsed.suggestedCategoryId,
+      });
+      if (!isSessionUnlocked && !isCloudAdmin) {
+        void recordSearchChannelUsage(getTodayISO(), channel);
+        void recordSearchQueryStat(q, normalizeArabic(q), hits.length === 0, channel);
+      }
+    },
+    [categories, visibleProducts, categoryMap, isSessionUnlocked, isCloudAdmin]
+  );
+
+  const handleResetAllFilters = useCallback(() => {
+    setSearchQuery('');
+    setSelectedCategoryId('all');
+    setOnlySpecial(false);
+    setSelectedBranchFilter('all');
+    setSortOption('manual');
+    setSmartFilters(EMPTY_SEARCH_FILTERS);
+    setLastImageSearch(null);
+  }, []);
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -385,7 +1120,10 @@ export default function App() {
   }, [products, flyers]);
 
   const shouldGroupByCategory =
-    selectedCategoryId === 'all' && sortOption === 'manual' && !searchQuery.trim();
+    selectedCategoryId === 'all' &&
+    effectiveSortOption === 'manual' &&
+    !searchQuery.trim() &&
+    !hasActiveSmartFilters(smartFilters);
 
   const groupedByCategory = useMemo(() => {
     if (!shouldGroupByCategory) return [];
@@ -397,7 +1135,7 @@ export default function App() {
     });
 
     const sections: Array<{ id: string; name: string; items: Product[] }> = [];
-    categories.forEach((cat) => {
+    displayCategories.forEach((cat) => {
       const items = buckets.get(cat.id);
       if (items && items.length > 0) {
         sections.push({ id: cat.id, name: cat.name, items });
@@ -417,7 +1155,7 @@ export default function App() {
     });
 
     return sections;
-  }, [shouldGroupByCategory, filteredProducts, categories, categoryMap]);
+  }, [shouldGroupByCategory, filteredProducts, displayCategories, categoryMap]);
 
   const handleScrollToSection = (sectionId: string) => {
     if (activeView !== 'storefront') {
@@ -431,13 +1169,16 @@ export default function App() {
   };
 
   const handleSelectStoreTab = (tab: 'magazine' | 'products', shouldScroll = true) => {
-    setStoreTab(tab);
+    const resolvedTab = isClosedLimitedModeForCustomer ? 'products' : tab;
+    setStoreTab(resolvedTab);
     if (activeView !== 'storefront') {
       setActiveView('storefront');
     }
     if (shouldScroll) {
       window.setTimeout(() => {
-        document.getElementById('store-tabs')?.scrollIntoView({ behavior: 'smooth' });
+        document
+          .getElementById(isClosedLimitedModeForCustomer ? 'catalog' : 'store-tabs')
+          ?.scrollIntoView({ behavior: 'smooth' });
       }, 60);
     }
   };
@@ -451,7 +1192,9 @@ export default function App() {
     const targetSortOrder = Math.max(0, next.findIndex((p) => p.id === product.id));
     commitProducts(next);
 
-    // Remember newly entered branch names inside settings.branches automatically
+    // Remember newly entered branch names & custom count phrases automatically inside settings
+    let nextSettings = settings;
+    let shouldUpdateSettings = false;
     if (product.availableBranches && product.availableBranches.length > 0) {
       const currentBranches = normalizeBranchList(settings.branches, 20);
       const mergedBranches = normalizeBranchList(
@@ -459,8 +1202,23 @@ export default function App() {
         20
       );
       if (mergedBranches.length > currentBranches.length) {
-        commitSettings({ ...settings, branches: mergedBranches });
+        nextSettings = { ...nextSettings, branches: mergedBranches };
+        shouldUpdateSettings = true;
       }
+    }
+    const cleanCountLabel = normalizeSellingUnitCountLabel(product.sellingUnitCountLabel);
+    if (cleanCountLabel) {
+      const currentLabels = normalizeSavedCountLabels(settings.savedCountLabels, 30);
+      if (!currentLabels.includes(cleanCountLabel)) {
+        nextSettings = {
+          ...nextSettings,
+          savedCountLabels: normalizeSavedCountLabels([cleanCountLabel, ...currentLabels], 30),
+        };
+        shouldUpdateSettings = true;
+      }
+    }
+    if (shouldUpdateSettings) {
+      commitSettings(nextSettings);
     }
 
     if (isCloudAdmin) {
@@ -781,6 +1539,41 @@ export default function App() {
     }
   };
 
+  const handleApplyReviewedSellingMethods = async () => {
+    const updates: Array<{ id: string; sellingMethod: SellingMethod }> = [];
+    const nextProducts = products.map((product) => {
+      if (isValidSellingMethod(product.sellingMethod)) return product;
+      const reviewed = REVIEWED_PRODUCT_SELLING_METHODS[product.id];
+      if (!reviewed) return product;
+      updates.push({ id: product.id, sellingMethod: reviewed });
+      return { ...product, sellingMethod: reviewed };
+    });
+
+    if (updates.length === 0) {
+      notify('جميع المنتجات المعتمدة تحتوي بالفعل على طريقة بيع محددة.');
+      return;
+    }
+
+    commitProducts(nextProducts);
+
+    if (isCloudAdmin) {
+      setIsSyncingCloud(true);
+      try {
+        await updateProductSellingMethodsBatchCloud(updates);
+        notify(`تم حفظ طرق البيع المعتمدة لـ ${updates.length} منتج في السحابة بنجاح.`);
+      } catch {
+        notify('تم الحفظ محلياً، لكن تعذّر تحديث السحابة حالياً. حاول مجدداً.', 'error');
+      } finally {
+        setIsSyncingCloud(false);
+      }
+      return;
+    }
+
+    notify(
+      `تم تحديث ${updates.length} منتج محلياً — اربط حساب Google للمالك لحفظ التحديث في السحابة.`
+    );
+  };
+
   const handleConnectOwnerGoogle = async () => {
     setCloudAuthError(null);
     setIsConnectingCloud(true);
@@ -887,10 +1680,6 @@ export default function App() {
     notify('تم تسجيل الخروج بنجاح.');
   };
 
-  const isStoreClosed = Boolean(settings.isStoreClosed);
-  const closedMessage = settings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض';
-  const hideOffersForCustomer = isStoreClosed && !isAdminUnlocked;
-
   const handleToggleStoreClosed = () => {
     const nextClosed = !isStoreClosed;
     commitSettings(
@@ -900,8 +1689,10 @@ export default function App() {
         closedMessage,
       },
       nextClosed
-        ? 'تم قفل الموقع وإخفاء العروض أمام جميع الزبائن.'
-        : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
+        ? 'تم قفل الموقع — يتبقى للزبائن فقط العروض الخاصة وقسم الخضار والفواكه.'
+        : isOfferCountdownEnded
+          ? 'تم فتح القفل اليدوي، لكن عداد العرض منتهٍ حالياً — حدّث وقت العرض لفتح كامل الموقع.'
+          : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
     );
   };
 
@@ -911,11 +1702,11 @@ export default function App() {
         storeName={settings.storeName}
         activeView={activeView}
         storeTab={storeTab}
-        hideStoreLinks={hideOffersForCustomer}
+        isClosedLimitedMode={isClosedLimitedModeForCustomer}
         onSelectStoreTab={(tab) => handleSelectStoreTab(tab)}
         onNavigateStore={() => {
           setActiveView('storefront');
-          setStoreTab('magazine');
+          setStoreTab(isClosedLimitedModeForCustomer ? 'products' : 'magazine');
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         onOpenAdmin={() => {
@@ -944,9 +1735,13 @@ export default function App() {
               onMoveProduct={handleMoveProductRelative}
               onReorderProduct={handleReorderProduct}
               onSaveSettings={commitSettings}
+              savedCountLabels={savedCountLabels}
+              onSaveCountLabel={handleSaveCountLabel}
+              onRemoveSavedCountLabel={handleRemoveSavedCountLabel}
               onImportBackup={handleImportBackup}
               onResetDemoData={handleResetDemoData}
               onSyncAllToCloud={handleSyncAllToCloud}
+              onApplyReviewedSellingMethods={handleApplyReviewedSellingMethods}
               isSyncingCloud={isSyncingCloud}
               isCloudAdmin={isCloudAdmin}
               cloudAdminEmail={firebaseUser?.email ?? null}
@@ -954,6 +1749,8 @@ export default function App() {
               isConnectingCloud={isConnectingCloud}
               onConnectOwnerGoogle={handleConnectOwnerGoogle}
               hasOutdatedCloudCatalog={hasOutdatedCloudCatalog}
+              isOfferCountdownEnded={isOfferCountdownEnded}
+              requestedTab={requestedAdminTab}
               onLogout={handleLogout}
               onNotify={notify}
             />
@@ -972,65 +1769,6 @@ export default function App() {
             <p className="text-sm font-semibold text-[#523E3A]">جارٍ التحقق من حالة العروض...</p>
           </div>
         </main>
-      ) : hideOffersForCustomer ? (
-        /* Full-page Styled Waiting Screen shown to ALL customers when the store is locked */
-        <main className="relative flex flex-1 items-center justify-center overflow-hidden bg-gradient-to-b from-[#9B0303] via-[#5A0202] to-[#1B0202] px-4 py-16 text-white">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden"
-          >
-            <img
-              src="/assets/emran_bg_watermark.png"
-              alt=""
-              decoding="async"
-              className="h-[72%] max-h-[460px] w-auto object-contain opacity-[0.16] select-none"
-            />
-          </div>
-          <SnowOverlay subtle />
-          <div className="pointer-events-none absolute -top-24 -right-24 h-80 w-80 rounded-full bg-[#C60000]/35 blur-3xl" />
-          <div className="pointer-events-none absolute -bottom-24 -left-24 h-80 w-80 rounded-full bg-white/10 blur-3xl" />
-
-          <div className="relative w-full max-w-xl rounded-3xl border border-white/15 bg-white/8 px-6 py-12 text-center shadow-2xl backdrop-blur-md sm:px-10 sm:py-14">
-            <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-2xl border border-[#FDE047]/35 bg-[#1E0303]/55 text-[#FDE047] shadow-lg">
-              <Clock className="h-9 w-9" />
-            </div>
-
-            <div className="mb-3 flex items-center justify-center gap-3">
-              <span className="h-px w-8 bg-gradient-to-l from-[#F4B400] to-transparent" aria-hidden="true" />
-              <p className="text-xs sm:text-sm font-bold tracking-[0.14em] text-[#FDE047]">
-                {settings.storeName} · {settings.storeSubtitle}
-              </p>
-              <span className="h-px w-8 bg-gradient-to-r from-[#F4B400] to-transparent" aria-hidden="true" />
-            </div>
-
-            <h1 className="font-display text-2xl sm:text-4xl font-extrabold leading-snug text-white">
-              {closedMessage}
-            </h1>
-
-            <p className="mx-auto mt-4 max-w-md text-sm sm:text-base leading-relaxed text-[#F5EBE2]/85">
-              نعمل حالياً على تحديث الأسعار وتجهيز أقوى العروض الخاصة بكم. تفضّلوا بزيارة هذه الصفحة مجدداً قريباً!
-            </p>
-
-            <div className="mx-auto mt-8 h-px w-24 bg-white/20" aria-hidden="true" />
-
-            <div className="mt-6 flex flex-col items-center justify-center gap-3 text-xs sm:text-sm text-[#F5EBE2]/85 sm:flex-row sm:gap-6">
-              {settings.phone && (
-                <div className="inline-flex items-center gap-2">
-                  <Phone className="h-4 w-4 text-[#FDE047]" />
-                  <span dir="ltr" className="tabular-nums font-semibold">
-                    {settings.phone}
-                  </span>
-                </div>
-              )}
-              {settings.openingHours && (
-                <div className="inline-flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-[#FDE047]" />
-                  <span>{settings.openingHours}</span>
-                </div>
-              )}
-            </div>
-          </div>
-        </main>
       ) : (
         <main className="relative flex-1">
           {/* Transparent background golden emblem watermark across the storefront */}
@@ -1046,24 +1784,44 @@ export default function App() {
             />
           </div>
 
-          {/* Owner-only Banner when store is locked */}
-          {isAdminUnlocked && isStoreClosed && (
+          {/* Owner-only Banner when store is manually locked or auto-closed by countdown */}
+          {isAdminUnlocked && isStoreEffectivelyClosed && (
             <div className="relative z-10 border-b border-[#B80000]/35 bg-[#FDF0F0]">
               <div className="mx-auto flex max-w-7xl flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-[#7A0404]">
                   <Lock className="h-4 w-4 shrink-0 text-[#B80000]" />
                   <span>
-                    الموقع مقفل حالياً أمام الزبائن وتظهر لهم رسالة: «{closedMessage}» — أنت تشاهد العروض كمدير فقط لتجهيزها.
+                    {isStoreClosed
+                      ? `الموقع مقفل حالياً يدوياً أمام الزبائن — يتبقى لهم فقط العروض الخاصة وقسم الخضار والفواكه، والباقي مخفي عنهم (رسالة القفل: «${closedMessage}»). أنت تشاهد كامل العروض كمدير.`
+                      : 'انتهى وقت عداد العرض وتم إغلاق الموقع تلقائياً أمام الزبائن — يتبقى لهم فقط العروض الخاصة وقسم الخضار والفواكه، والباقي مخفي عنهم. أنت تشاهد كامل العروض كمدير.'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleToggleStoreClosed}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#4D8B1E] px-4 py-2 text-xs font-bold text-white hover:bg-[#3A6B15] cursor-pointer whitespace-nowrap"
-                >
-                  <Unlock className="h-3.5 w-3.5" />
-                  <span>تشغيل الموقع وإظهار العروض</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isOfferCountdownEnded && !isStoreClosed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRequestedAdminTab({ tab: 'settings', nonce: Date.now() });
+                        setActiveView('admin');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#B80000] px-4 py-2 text-xs font-bold text-white hover:bg-[#7A0404] cursor-pointer whitespace-nowrap"
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>تعديل وقت العرض لفتحه</span>
+                    </button>
+                  )}
+                  {isStoreClosed && (
+                    <button
+                      type="button"
+                      onClick={handleToggleStoreClosed}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#4D8B1E] px-4 py-2 text-xs font-bold text-white hover:bg-[#3A6B15] cursor-pointer whitespace-nowrap"
+                    >
+                      <Unlock className="h-3.5 w-3.5" />
+                      <span>{isOfferCountdownEnded ? 'فتح القفل اليدوي' : 'تشغيل الموقع وإظهار العروض'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1098,16 +1856,25 @@ export default function App() {
                   <div className="flex items-start justify-between gap-2 sm:gap-5">
                     <div className="min-w-0 flex-1 max-w-2xl pt-2 sm:pt-1">
                       <div className="mb-3 flex flex-wrap items-center gap-2.5">
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/12 px-3 py-1 text-[11px] sm:text-xs font-bold tracking-wider text-white backdrop-blur-xs">
-                          <Snowflake className="h-3.5 w-3.5 text-[#FDE047]" />
-                          <span dir="ltr">EMRAN BIG SALE · 19–20 / 12</span>
-                        </span>
+                        {!isClosedLimitedModeForCustomer ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/12 px-3 py-1 text-[11px] sm:text-xs font-bold tracking-wider text-white backdrop-blur-xs">
+                            <Snowflake className="h-3.5 w-3.5 text-[#FDE047]" />
+                            <span dir="ltr">EMRAN BIG SALE · 19–20 / 12</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FDE047]/45 bg-[#1E0303]/60 px-3 py-1 text-[11px] sm:text-xs font-bold text-[#FDE047] backdrop-blur-xs">
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>العروض الخاصة والخضار والفواكه فقط</span>
+                          </span>
+                        )}
                         <p className="text-xs sm:text-sm font-bold tracking-[0.12em] text-[#FDE047]">
                           {settings.storeSubtitle}
                         </p>
                       </div>
                       <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-extrabold leading-[1.2] tracking-tight text-white [text-wrap:balance] drop-shadow-[0_2px_10px_rgba(30,3,3,0.45)]">
-                        أحدث عروض وأسعار {settings.storeName} بين يديك
+                        {isClosedLimitedModeForCustomer
+                          ? `العروض الخاصة وقسم الخضار والفواكه في ${settings.storeName}`
+                          : `أحدث عروض وأسعار ${settings.storeName} بين يديك`}
                       </h1>
                     </div>
 
@@ -1126,49 +1893,102 @@ export default function App() {
                     </div>
                   </div>
 
-                  {offerWindowText && (
-                    <div className="mt-3 inline-flex items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/55 px-3.5 py-2 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
-                      <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
-                      <span>وقت العرض: {offerWindowText}</span>
+                  {isClosedLimitedModeForCustomer ? (
+                    <div className="mt-3.5 space-y-2.5">
+                      <div className="inline-flex max-w-xl items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/60 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
+                        {isStoreClosed ? (
+                          <Lock className="h-4 w-4 shrink-0 text-[#FDE047]" />
+                        ) : (
+                          <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
+                        )}
+                        <span>
+                          {isStoreClosed
+                            ? `${closedMessage} — يتوفر حالياً العروض الخاصة وقسم الخضار والفواكه فقط.`
+                            : 'انتهى وقت العرض العام — يتوفر حالياً العروض الخاصة وقسم الخضار والفواكه فقط.'}
+                        </span>
+                      </div>
+                      {!isStoreClosed && settings.showOfferCountdown !== false && (
+                        <div>
+                          <OfferCountdown
+                            variant="hero"
+                            startAt={settings.offerStartAt}
+                            endAt={settings.offerEndAt}
+                          />
+                        </div>
+                      )}
                     </div>
-                  )}
-                  {settings.showOfferCountdown !== false && (
-                    <div className="mt-3.5">
-                      <OfferCountdown
-                        variant="hero"
-                        startAt={settings.offerStartAt}
-                        endAt={settings.offerEndAt}
-                      />
-                    </div>
+                  ) : (
+                    <>
+                      {offerWindowText && (
+                        <div className="mt-3 inline-flex items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/55 px-3.5 py-2 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
+                          <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
+                          <span>وقت العرض: {offerWindowText}</span>
+                        </div>
+                      )}
+                      {settings.showOfferCountdown !== false && (
+                        <div className="mt-3.5">
+                          <OfferCountdown
+                            variant="hero"
+                            startAt={settings.offerStartAt}
+                            endAt={settings.offerEndAt}
+                          />
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <p className="mt-4 text-sm sm:text-base leading-7 text-white/90 max-w-xl">
-                    تصفّح جميع المنتجات الطازجة والمواد التموينية والعروض الخاصة مباشرة من كاميرا هاتفك دون الحاجة لتحميل أي تطبيق أو إنشاء حساب.
+                    {isClosedLimitedModeForCustomer
+                      ? 'يمكنكم الآن تصفّح أصناف العروض الخاصة وقسم الخضار والفواكه الطازجة بانتظار إطلاق نشرة العروض القادمة.'
+                      : 'تصفّح جميع المنتجات الطازجة والمواد التموينية والعروض الخاصة مباشرة من كاميرا هاتفك دون الحاجة لتحميل أي تطبيق أو إنشاء حساب.'}
                   </p>
 
-                  <div className="mt-7 flex flex-wrap items-center gap-3">
+                  <div className="mt-7 grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
+                    {!isClosedLimitedModeForCustomer && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectStoreTab('magazine')}
+                        className="inline-flex min-w-0 items-center justify-center gap-1.5 sm:gap-2 rounded-xl bg-white px-3 sm:px-6 py-3 text-xs sm:text-sm font-extrabold text-[#8F0303] shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#FEF3C7] cursor-pointer"
+                      >
+                        <Images className="h-4 w-4 shrink-0 text-[#B80000]" />
+                        <span className="truncate">
+                          <span className="sm:hidden">مجلة العروض</span>
+                          <span className="hidden sm:inline">مجلة عروض عمران مول</span>{' '}
+                          <span className="tabular-nums">({flyers.length})</span>
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => handleSelectStoreTab('magazine')}
-                      className="inline-flex items-center gap-2 rounded-xl bg-white px-6 py-3 text-sm font-extrabold text-[#8F0303] shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#FEF3C7] cursor-pointer whitespace-nowrap"
+                      onClick={() =>
+                        isClosedLimitedModeForCustomer
+                          ? handleScrollToSection('catalog')
+                          : handleSelectStoreTab('products')
+                      }
+                      className={`inline-flex min-w-0 items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-3 sm:px-5 py-3 text-xs sm:text-sm font-semibold transition-all duration-200 hover:-translate-y-0.5 cursor-pointer ${
+                        isClosedLimitedModeForCustomer
+                          ? 'col-span-2 sm:col-span-1 bg-white font-extrabold text-[#8F0303] shadow-sm hover:bg-[#FEF3C7]'
+                          : 'border border-white/35 bg-[#1E0303]/35 text-white backdrop-blur-xs hover:bg-white/15'
+                      }`}
                     >
-                      <Images className="h-4 w-4 text-[#B80000]" />
-                      <span>مجلة عروض عمران مول ({flyers.length})</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectStoreTab('products')}
-                      className="inline-flex items-center gap-2 rounded-xl border border-white/35 bg-[#1E0303]/35 px-5 py-3 text-sm font-semibold text-white backdrop-blur-xs transition-all duration-200 hover:-translate-y-0.5 hover:bg-white/15 cursor-pointer whitespace-nowrap"
-                    >
-                      <LayoutGrid className="h-4 w-4 text-[#FDE047]" />
-                      <span>المنتجات منفصلة ({visibleProducts.length})</span>
+                      <LayoutGrid
+                        className={`h-4 w-4 shrink-0 ${
+                          isClosedLimitedModeForCustomer ? 'text-[#B80000]' : 'text-[#FDE047]'
+                        }`}
+                      />
+                      <span className="truncate">
+                        {isClosedLimitedModeForCustomer
+                          ? 'العروض الخاصة والخضار والفواكه'
+                          : 'المنتجات منفصلة'}{' '}
+                        <span className="tabular-nums">({visibleProducts.length})</span>
+                      </span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setIsQrModalOpen(true)}
-                      className="inline-flex items-center gap-2 rounded-xl border border-white/30 bg-[#1E0303]/25 px-5 py-3 text-sm font-semibold text-white backdrop-blur-xs transition-all duration-200 hover:-translate-y-0.5 hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                      className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 rounded-xl border border-white/30 bg-[#1E0303]/25 px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white backdrop-blur-xs transition-all duration-200 hover:-translate-y-0.5 hover:bg-white/15 cursor-pointer whitespace-nowrap"
                     >
-                      <QrCode className="h-4 w-4 text-[#FDE047]" />
+                      <QrCode className="h-4 w-4 shrink-0 text-[#FDE047]" />
                       <span>رمز QR للمتجر</span>
                     </button>
                   </div>
@@ -1209,62 +2029,80 @@ export default function App() {
             </div>
           </section>
 
-          {/* Top Standalone Switcher: مجلة عروض عمران مول (First) vs المنتجات والأقسام */}
-          <section id="store-tabs" className="sticky top-16 z-30 border-b border-[#DCE6F2] bg-white/95 backdrop-blur-md">
-            <div className="mx-auto max-w-7xl px-4 py-3 sm:px-6 lg:px-8">
-              <div
-                className="flex items-center gap-2 overflow-x-auto no-scrollbar"
-                role="tablist"
-                aria-label="أقسام عرض الموقع"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={storeTab === 'magazine'}
-                  onClick={() => handleSelectStoreTab('magazine', false)}
-                  className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                    storeTab === 'magazine'
-                      ? 'bg-[#B80000] text-white shadow-sm'
-                      : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
-                  }`}
+          {/* Top Standalone Switcher: hidden in closed mode so magazine tab disappears completely */}
+          {!isClosedLimitedModeForCustomer && (
+            <section id="store-tabs" className="sticky top-16 z-30 border-b border-[#DCE6F2] bg-white/95 backdrop-blur-md">
+              <div className="mx-auto max-w-7xl px-3 py-2.5 sm:px-6 sm:py-3 lg:px-8">
+                <div
+                  className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2.5"
+                  role="tablist"
+                  aria-label="أقسام عرض الموقع"
                 >
-                  <Images className="h-4 w-4 shrink-0" />
-                  <span>مجلة عروض عمران مول</span>
-                  <span
-                    className={`text-xs font-bold tabular-nums ${
-                      storeTab === 'magazine' ? 'text-white/85' : 'text-[#7D6660]'
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={storeTab === 'magazine'}
+                    onClick={() => handleSelectStoreTab('magazine', false)}
+                    className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
+                      storeTab === 'magazine'
+                        ? 'bg-[#B80000] text-white shadow-sm'
+                        : 'emran-cta-glow border border-[#BAE6FD]/70 bg-gradient-to-l from-[#0284C7] via-[#0369A1] to-[#1E3A8A] text-white hover:brightness-110'
                     }`}
                   >
-                    ({flyers.length})
-                  </span>
-                </button>
+                    {storeTab !== 'magazine' && <ButtonSnowOverlay />}
+                    <Images
+                      className={`relative h-4 w-4 shrink-0 ${
+                        storeTab === 'magazine' ? 'text-white' : 'text-[#FDE047]'
+                      }`}
+                    />
+                    <span className="relative truncate drop-shadow-[0_1px_2px_rgba(12,35,64,0.35)]">
+                      <span className="sm:hidden">مجلة عمران مول</span>
+                      <span className="hidden sm:inline">مجلة عروض عمران مول</span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
+                        storeTab === 'magazine' ? 'text-white/85' : 'text-[#E0F2FE]'
+                      }`}
+                    >
+                      ({flyers.length})
+                    </span>
+                  </button>
 
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={storeTab === 'products'}
-                  onClick={() => handleSelectStoreTab('products', false)}
-                  className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                    storeTab === 'products'
-                      ? 'bg-[#2B0404] text-white shadow-sm'
-                      : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
-                  }`}
-                >
-                  <LayoutGrid className="h-4 w-4 shrink-0" />
-                  <span>المنتجات والأقسام منفصلة</span>
-                  <span
-                    className={`text-xs font-bold tabular-nums ${
-                      storeTab === 'products' ? 'text-white/85' : 'text-[#7D6660]'
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={storeTab === 'products'}
+                    onClick={() => handleSelectStoreTab('products', false)}
+                    className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
+                      storeTab === 'products'
+                        ? 'bg-[#2B0404] text-white shadow-sm'
+                        : 'emran-cta-glow border border-[#BAE6FD]/70 bg-gradient-to-l from-[#0284C7] via-[#0369A1] to-[#1E3A8A] text-white hover:brightness-110'
                     }`}
                   >
-                    ({visibleProducts.length})
-                  </span>
-                </button>
+                    {storeTab !== 'products' && <ButtonSnowOverlay />}
+                    <LayoutGrid
+                      className={`relative h-4 w-4 shrink-0 ${
+                        storeTab === 'products' ? 'text-white' : 'text-[#FDE047]'
+                      }`}
+                    />
+                    <span className="relative truncate drop-shadow-[0_1px_2px_rgba(12,35,64,0.35)]">
+                      <span className="sm:hidden">المنتجات منفصلة</span>
+                      <span className="hidden sm:inline">المنتجات والأقسام منفصلة</span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
+                        storeTab === 'products' ? 'text-white/85' : 'text-[#E0F2FE]'
+                      }`}
+                    >
+                      ({visibleProducts.length})
+                    </span>
+                  </button>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
-          {storeTab === 'magazine' ? (
+          {!isClosedLimitedModeForCustomer && storeTab === 'magazine' ? (
             /* Standalone Tab 1: مجلة عروض عمران مول */
             <section id="posters-gallery" className="relative z-10 bg-transparent">
               <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
@@ -1301,13 +2139,12 @@ export default function App() {
                         <span>{isFlyerReorderMode ? 'إنهاء ترتيب الصفحات' : 'ترتيب صفحات المجلة'}</span>
                       </button>
                     )}
-                    <button
-                      type="button"
+                    <WinterSnowButton
                       onClick={() => handleSelectStoreTab('products')}
-                      className="rounded-lg border border-[#E6DDD5] bg-white px-4 py-2 text-xs sm:text-sm font-bold text-[#1E0303] hover:border-[#B80000] hover:text-[#B80000] cursor-pointer whitespace-nowrap"
+                      icon={<LayoutGrid className="h-4 w-4 sm:h-[18px] sm:w-[18px]" />}
                     >
                       تصفح المنتجات منفصلة
-                    </button>
+                    </WinterSnowButton>
                   </div>
                 </div>
 
@@ -1457,60 +2294,68 @@ export default function App() {
             <>
               <section id="categories-bar" className="relative z-20 border-b border-[#E6DDD5] bg-white">
                 <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8 space-y-4">
-                  {/* Search & Sort Row */}
-                  <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                    <div className="relative flex-1 max-w-lg">
-                      <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#7D6660]" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="ابحث عن منتج بالاسم (مثال: أرز، حليب، جبنة)..."
-                        className="w-full rounded-lg border border-[#E6DDD5] bg-[#FAF6F2] py-2.5 pr-10 pl-10 text-sm text-[#1E0303] transition-colors focus:border-[#C60000] focus:bg-white focus:outline-none"
-                      />
-                      {searchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setSearchQuery('')}
-                          aria-label="مسح البحث"
-                          className="absolute left-3 top-1/2 -translate-y-1/2 text-[#7D6660] hover:text-[#1E0303] cursor-pointer"
-                        >
-                          <X className="h-4 w-4" />
-                        </button>
-                      )}
-                    </div>
+                  {/* Smart Search & Filters Row */}
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                    <SmartSearchBar
+                      value={searchQuery}
+                      onChange={(nextVal) => {
+                        setSearchQuery(nextVal);
+                        if (!nextVal.trim()) setLastImageSearch(null);
+                      }}
+                      onSubmitSearch={handleSubmitSmartSearch}
+                      products={visibleProducts}
+                      categories={displayCategories}
+                      categoryMap={categoryMap}
+                      currency={settings.currency}
+                      onSelectProduct={handleOpenProductFromSearch}
+                      onImageSearchResults={({ analysis, matches }) => {
+                        setLastImageSearch({ analysis, matches });
+                      }}
+                      onChannelUsed={handleRecordChannel}
+                      isImageModalOpen={isImageSearchOpen}
+                      onSetImageModalOpen={setIsImageSearchOpen}
+                    />
 
-                    <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar">
+                    <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap lg:flex-nowrap lg:items-center lg:gap-2">
                       <button
                         type="button"
-                        onClick={() => setOnlySpecial((v) => !v)}
-                        className={`rounded-lg border px-3.5 py-2.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          onlySpecial
+                        onClick={() => setShowSmartFilters((v) => !v)}
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                          showSmartFilters || activeFilterCount > 0
+                            ? 'border-[#1E0303] bg-[#1E0303] text-[#FDE047]'
+                            : 'border-[#E6DDD5] bg-white text-[#1E0303] hover:border-[#B80000]'
+                        }`}
+                      >
+                        <SlidersHorizontal className="h-4 w-4 shrink-0" />
+                        <span>فلاتر ذكية</span>
+                        {activeFilterCount > 0 && (
+                          <span className="rounded-full bg-[#B80000] px-1.5 py-0.5 text-[10px] font-black text-white tabular-nums leading-none">
+                            {activeFilterCount}
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSmartFilters((prev) => ({ ...prev, onlyFavorites: !prev.onlyFavorites }))
+                        }
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                          smartFilters.onlyFavorites
                             ? 'border-[#B80000] bg-[#B80000] text-white'
                             : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#B80000] hover:text-[#B80000]'
                         }`}
                       >
-                        العروض الخاصة فقط
+                        <Heart className={`h-4 w-4 shrink-0 ${smartFilters.onlyFavorites ? 'fill-current' : ''}`} />
+                        <span>المفضلة ({favoriteIds.length})</span>
                       </button>
-
-                      <select
-                        value={sortOption}
-                        onChange={(e) => setSortOption(e.target.value as SortOption)}
-                        aria-label="ترتيب المنتجات"
-                        className="rounded-lg border border-[#E6DDD5] bg-white px-3.5 py-2.5 text-xs sm:text-sm font-medium text-[#1E0303] focus:border-[#C60000] focus:outline-none shrink-0 cursor-pointer"
-                      >
-                        <option value="manual">الترتيب الافتراضي</option>
-                        <option value="price-asc">السعر: من الأقل للأعلى</option>
-                        <option value="price-desc">السعر: من الأعلى للأقل</option>
-                        <option value="name">الاسم: أ - ي</option>
-                      </select>
 
                       {knownBranches.length > 0 && (
                         <select
                           value={selectedBranchFilter}
                           onChange={(e) => setSelectedBranchFilter(e.target.value)}
                           aria-label="تصفية حسب الفرع"
-                          className={`rounded-lg border px-3.5 py-2.5 text-xs sm:text-sm font-semibold focus:border-amber-600 focus:outline-none shrink-0 cursor-pointer ${
+                          className={`min-w-0 rounded-xl border px-3 py-2.5 text-xs sm:text-sm font-semibold focus:border-amber-600 focus:outline-none cursor-pointer ${
                             selectedBranchFilter !== 'all'
                               ? 'border-amber-500 bg-amber-50 text-amber-900'
                               : 'border-[#E6DDD5] bg-white text-[#1E0303]'
@@ -1526,6 +2371,20 @@ export default function App() {
                         </select>
                       )}
 
+                      <select
+                        value={sortOption}
+                        onChange={(e) => setSortOption(e.target.value as SortOption)}
+                        aria-label="ترتيب المنتجات"
+                        className={`min-w-0 rounded-xl border border-[#E6DDD5] bg-white px-3 py-2.5 text-xs sm:text-sm font-medium text-[#1E0303] focus:border-[#C60000] focus:outline-none cursor-pointer ${
+                          knownBranches.length > 0 ? 'col-span-2 sm:col-span-1' : ''
+                        }`}
+                      >
+                        <option value="manual">الترتيب الافتراضي</option>
+                        <option value="price-asc">السعر: من الأقل للأعلى</option>
+                        <option value="price-desc">السعر: من الأعلى للأقل</option>
+                        <option value="name">الاسم: أ - ي</option>
+                      </select>
+
                       {isAdminUnlocked && (
                         <button
                           type="button"
@@ -1534,7 +2393,7 @@ export default function App() {
                             setIsReorderMode(next);
                             if (next) setSortOption('manual');
                           }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          className={`col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                             isReorderMode
                               ? 'border-[#1E0303] bg-[#1E0303] text-[#FDE047]'
                               : 'border-[#B80000]/40 bg-[#FDF0F0] text-[#B80000] hover:bg-[#B80000] hover:text-white'
@@ -1547,70 +2406,277 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Scrollable Category Tabs — always visible so owner can switch categories while reordering */}
-                  <div
-                    className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
-                    role="tablist"
-                    aria-label="أقسام المنتجات"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={selectedCategoryId === 'all'}
-                      onClick={() => {
-                        setSelectedCategoryId('all');
-                        if (isReorderMode) setReorderScope('items');
-                      }}
-                      className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        selectedCategoryId === 'all'
-                          ? 'bg-[#2B0404] text-white'
-                          : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
-                      }`}
-                    >
-                      جميع الأقسام ({visibleProducts.filter((p) => (!onlySpecial || p.isSpecialOffer) && matchesBranchFilter(p)).length})
-                    </button>
-                    {categories.map((cat) => {
-                      const catCount = categoryCounts.get(cat.id) || 0;
-                      const isSpecialTab = cat.id === 'cat-special' || cat.name.trim() === 'العروض الخاصة';
-                      const isSelected = selectedCategoryId === cat.id;
-                      return (
+                  {/* Active Natural Language Intent Summary */}
+                  {parsedSearchQuery.hasNaturalIntent && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs text-sky-950">
+                      <Sparkles className="h-4 w-4 shrink-0 text-[#0369A1]" />
+                      <span className="font-bold">فهمنا طلبك تلقائياً:</span>
+                      {parsedSearchQuery.intentLabels.map((label) => (
+                        <span
+                          key={label}
+                          className="rounded-md bg-white px-2 py-0.5 text-[11px] font-bold text-[#0369A1] border border-sky-200"
+                        >
+                          {label}
+                        </span>
+                      ))}
+                      {parsedSearchQuery.cleanQuery && (
+                        <span className="text-[11px] text-sky-800">
+                          كلمة البحث: «{parsedSearchQuery.cleanQuery}»
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Expandable Smart Filters Panel */}
+                  {showSmartFilters && (
+                    <div className="rounded-2xl border border-[#E6DDD5] bg-[#FAF6F2] p-4 space-y-3">
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        <div className="space-y-1">
+                          <label htmlFor="flt-min-price" className="block text-[11px] font-bold text-[#523E3A]">
+                            أقل سعر ({settings.currency})
+                          </label>
+                          <input
+                            id="flt-min-price"
+                            type="number"
+                            min="0"
+                            step="0.1"
+                            inputMode="decimal"
+                            value={smartFilters.minPrice}
+                            onChange={(e) =>
+                              setSmartFilters((prev) => ({ ...prev, minPrice: e.target.value }))
+                            }
+                            placeholder="0"
+                            className="w-full rounded-lg border border-[#E6DDD5] bg-white px-3 py-2 text-xs tabular-nums text-[#1E0303] focus:border-[#B80000] focus:outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="flt-max-price" className="block text-[11px] font-bold text-[#523E3A]">
+                            أعلى سعر ({settings.currency})
+                          </label>
+                          <input
+                            id="flt-max-price"
+                            type="number"
+                            min="0"
+                            step="0.1"
+                            inputMode="decimal"
+                            value={smartFilters.maxPrice}
+                            onChange={(e) =>
+                              setSmartFilters((prev) => ({ ...prev, maxPrice: e.target.value }))
+                            }
+                            placeholder="مثال: 5"
+                            className="w-full rounded-lg border border-[#E6DDD5] bg-white px-3 py-2 text-xs tabular-nums text-[#1E0303] focus:border-[#B80000] focus:outline-none"
+                          />
+                        </div>
+                        <div className="col-span-2 sm:col-span-2 space-y-1">
+                          <label htmlFor="flt-brand" className="block text-[11px] font-bold text-[#523E3A]">
+                            العلامة التجارية
+                          </label>
+                          <select
+                            id="flt-brand"
+                            value={smartFilters.brand}
+                            onChange={(e) =>
+                              setSmartFilters((prev) => ({ ...prev, brand: e.target.value }))
+                            }
+                            className="w-full rounded-lg border border-[#E6DDD5] bg-white px-3 py-2 text-xs text-[#1E0303] focus:border-[#B80000] focus:outline-none"
+                          >
+                            <option value="all">جميع العلامات التجارية</option>
+                            {availableBrands.map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
-                          key={cat.id}
                           type="button"
-                          role="tab"
-                          aria-selected={isSelected}
-                          onClick={() => {
-                            setSelectedCategoryId(cat.id);
-                            if (isReorderMode) setReorderScope('items');
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            isSelected
-                              ? isSpecialTab
-                                ? 'bg-[#1E0303] text-[#FDE047] shadow-xs'
-                                : 'bg-[#B80000] text-white'
-                              : isSpecialTab
-                                ? 'border border-[#B80000]/35 bg-[#FDF0F0] text-[#7A0404] hover:bg-[#B80000] hover:text-white'
-                                : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
+                          onClick={() => setOnlySpecial((v) => !v)}
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                            onlySpecial
+                              ? 'border-[#B80000] bg-[#B80000] text-white'
+                              : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#B80000]'
                           }`}
                         >
-                          {isSpecialTab && <Sparkles className="h-3.5 w-3.5 shrink-0" />}
-                          <span>{cat.name}</span>
-                          {catCount > 0 && (
-                            <span
-                              className={`text-[11px] font-bold tabular-nums ${
+                          العروض الخاصة
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSmartFilters((prev) => ({
+                              ...prev,
+                              onlyDiscounted: !prev.onlyDiscounted,
+                            }))
+                          }
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                            smartFilters.onlyDiscounted
+                              ? 'border-[#B80000] bg-[#B80000] text-white'
+                              : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#B80000]'
+                          }`}
+                        >
+                          المخفضة فقط
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSmartFilters((prev) => ({ ...prev, onlyNew: !prev.onlyNew }))
+                          }
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                            smartFilters.onlyNew
+                              ? 'border-[#4D8B1E] bg-[#4D8B1E] text-white'
+                              : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#4D8B1E]'
+                          }`}
+                        >
+                          المضافة حديثاً
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSmartFilters((prev) => ({
+                              ...prev,
+                              onlyAvailablePriced: !prev.onlyAvailablePriced,
+                            }))
+                          }
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                            smartFilters.onlyAvailablePriced
+                              ? 'border-[#1E0303] bg-[#1E0303] text-white'
+                              : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#1E0303]'
+                          }`}
+                        >
+                          المتوفرة بسعر واضح
+                        </button>
+
+                        {(activeFilterCount > 0 || searchQuery.trim() || sortOption !== 'manual') && (
+                          <button
+                            type="button"
+                            onClick={handleResetAllFilters}
+                            className="mr-auto inline-flex items-center gap-1 rounded-lg border border-[#B80000]/30 bg-white px-3 py-1.5 text-xs font-bold text-[#B80000] hover:bg-[#FDF0F0] cursor-pointer"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>مسح جميع الفلاتر</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Scrollable Category Tabs (only Special Offers & Produce when closed) */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-[#1E0303]">
+                        الأقسام المتاحة ({displayCategories.length})
+                      </span>
+                      {displayCategories.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            categoryRailRef.current?.scrollBy({ left: -200, behavior: 'smooth' });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full bg-[#FDF0F0] px-2.5 py-1 text-[11px] font-bold text-[#B80000] hover:bg-[#B80000] hover:text-white transition-colors cursor-pointer"
+                        >
+                          <span>اسحب لليسار لباقي الأقسام</span>
+                          <ChevronLeft className="h-3.5 w-3.5 emran-swipe-hint shrink-0" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="relative">
+                      <div
+                        ref={categoryRailRef}
+                        className={`flex items-center gap-2 overflow-x-auto no-scrollbar touch-pan-x pb-0.5 ${
+                          displayCategories.length > 2 ? 'pl-10' : ''
+                        }`}
+                        role="tablist"
+                        aria-label="أقسام المنتجات"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={selectedCategoryId === 'all'}
+                          onClick={() => {
+                            setSelectedCategoryId('all');
+                            if (isReorderMode) setReorderScope('items');
+                          }}
+                          className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            selectedCategoryId === 'all'
+                              ? 'bg-[#2B0404] text-white'
+                              : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
+                          }`}
+                        >
+                          {isClosedLimitedModeForCustomer ? 'جميع المتاح' : 'جميع الأقسام'} (
+                          {
+                            visibleProducts.filter(
+                              (p) => (!onlySpecial || p.isSpecialOffer) && matchesBranchFilter(p)
+                            ).length
+                          }
+                          )
+                        </button>
+                        {displayCategories.map((cat) => {
+                          const catCount = categoryCounts.get(cat.id) || 0;
+                          const isSpecialTab =
+                            cat.id === 'cat-special' || cat.name.trim() === 'العروض الخاصة';
+                          const isSelected = selectedCategoryId === cat.id;
+                          return (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                setSelectedCategoryId(cat.id);
+                                if (isReorderMode) setReorderScope('items');
+                              }}
+                              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                                 isSelected
                                   ? isSpecialTab
-                                    ? 'text-[#FDE047]/85'
-                                    : 'text-white/85'
-                                  : 'text-[#7D6660]'
+                                    ? 'bg-[#1E0303] text-[#FDE047] shadow-xs'
+                                    : 'bg-[#B80000] text-white'
+                                  : isSpecialTab
+                                    ? 'border border-[#B80000]/35 bg-[#FDF0F0] text-[#7A0404] hover:bg-[#B80000] hover:text-white'
+                                    : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
                               }`}
                             >
-                              ({catCount})
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                              {isSpecialTab && <Sparkles className="h-3.5 w-3.5 shrink-0" />}
+                              <span>{cat.name}</span>
+                              {catCount > 0 && (
+                                <span
+                                  className={`text-[11px] font-bold tabular-nums ${
+                                    isSelected
+                                      ? isSpecialTab
+                                        ? 'text-[#FDE047]/85'
+                                        : 'text-white/85'
+                                      : 'text-[#7D6660]'
+                                  }`}
+                                >
+                                  ({catCount})
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {displayCategories.length > 2 && (
+                        <>
+                          {/* Soft left edge fade + scroll button signaling more categories */}
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-y-0 left-0 w-14 bg-gradient-to-r from-white via-white/85 to-transparent"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              categoryRailRef.current?.scrollBy({ left: -200, behavior: 'smooth' });
+                            }}
+                            aria-label="عرض باقي الأقسام"
+                            className="absolute left-0 top-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-full border border-[#B80000]/30 bg-white text-[#B80000] shadow-sm hover:bg-[#B80000] hover:text-white transition-colors cursor-pointer"
+                          >
+                            <ChevronLeft className="h-4 w-4 emran-swipe-hint" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   {/* Owner-only Reorder Panel */}
@@ -1740,57 +2806,149 @@ export default function App() {
                   <div>
                     <h2 className="font-display text-xl sm:text-2xl font-bold text-[#1E0303]">
                       {selectedCategoryId === 'all'
-                        ? onlySpecial
-                          ? 'العروض الخاصة موزعة حسب الأقسام'
-                          : 'جميع المنتجات والعروض منفصلة حسب القسم'
+                        ? isClosedLimitedModeForCustomer
+                          ? 'العروض الخاصة وقسم الخضار والفواكه'
+                          : onlySpecial
+                            ? 'العروض الخاصة موزعة حسب الأقسام'
+                            : 'جميع المنتجات والعروض منفصلة حسب القسم'
                         : categoryMap.get(selectedCategoryId) || 'المنتجات'}
                     </h2>
                     <p className="mt-1 text-xs sm:text-sm text-[#7D6660]">
-                      {offerWindowText
-                        ? `وقت العرض: ${offerWindowText} — اضغط على أي منتج لعرض تفاصيله.`
-                        : 'اضغط على أي منتج لعرض تفاصيله.'}
+                      {isClosedLimitedModeForCustomer
+                        ? 'المتاح حالياً للزبائن: العروض الخاصة وقسم الخضار والفواكه فقط — اضغط على أي منتج لعرض تفاصيله.'
+                        : offerWindowText
+                          ? `وقت العرض: ${offerWindowText} — اضغط على أي منتج لعرض تفاصيله.`
+                          : 'اضغط على أي منتج لعرض تفاصيله.'}
                     </p>
                   </div>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => handleSelectStoreTab('magazine')}
-                      className="text-xs sm:text-sm font-bold text-[#B80000] hover:text-[#7A0404] underline underline-offset-4 cursor-pointer whitespace-nowrap"
-                    >
-                      العودة لمجلة عروض عمران مول
-                    </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {!isClosedLimitedModeForCustomer && (
+                      <WinterSnowButton
+                        onClick={() => handleSelectStoreTab('magazine')}
+                        icon={<Images className="h-4 w-4 sm:h-[18px] sm:w-[18px]" />}
+                      >
+                        العودة لمجلة عروض عمران مول
+                      </WinterSnowButton>
+                    )}
                     <span className="text-xs sm:text-sm text-[#7D6660] tabular-nums whitespace-nowrap shrink-0">
                       {filteredProducts.length} {filteredProducts.length === 1 ? 'صنف' : 'أصناف'}
                     </span>
                   </div>
                 </div>
 
+                {lastImageSearch && lastImageSearch.analysis.detectedName && (
+                  <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-sky-200 bg-sky-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-0.5 text-xs sm:text-sm text-sky-950">
+                      <p className="font-extrabold">
+                        نتائج البحث بالصورة: «{lastImageSearch.analysis.detectedName}»
+                        {lastImageSearch.analysis.brand ? ` · ${lastImageSearch.analysis.brand}` : ''}
+                      </p>
+                      <p className="text-xs text-sky-800">
+                        {lastImageSearch.matches.length > 0
+                          ? `تم العثور على ${lastImageSearch.matches.length} منتج مشابه أو مطابق تقريبياً.`
+                          : 'لم نجد منتجاً مطابقاً تماماً، نعرض لك أقرب البدائل المتوفرة.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setIsImageSearchOpen(true)}
+                        className="rounded-lg bg-[#0369A1] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#075985] cursor-pointer"
+                      >
+                        عرض نسب التشابه
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLastImageSearch(null)}
+                        className="rounded-lg border border-sky-300 bg-white px-3 py-2 text-xs font-bold text-sky-900 hover:bg-sky-100 cursor-pointer"
+                      >
+                        إخفاء
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {filteredProducts.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-[#D6C9BE] bg-white px-6 py-16 text-center">
-                    <p className="font-display text-base font-bold text-[#1E0303]">
-                      {selectedCategoryId === 'cat-special'
-                        ? 'قسم العروض الخاصة جاهز!'
-                        : 'لا توجد أصناف مطابقة لبحثك حالياً'}
-                    </p>
-                    <p className="mt-1.5 text-sm text-[#7D6660]">
-                      {selectedCategoryId === 'cat-special'
-                        ? isAdminUnlocked
-                          ? 'يمكنك نقل أي منتج إلى قسم «العروض الخاصة» عبر زر «تعديل» على المنتج أو إضافة منتج جديد من لوحة الإدارة.'
-                          : 'ترقّبوا أقوى العروض الخاصة هنا قريباً!'
-                        : 'جرّب البحث بكلمة أخرى أو تصفّح جميع الأقسام المتاحة.'}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setSelectedCategoryId('all');
-                        setOnlySpecial(false);
-                        setSelectedBranchFilter('all');
-                      }}
-                      className="mt-5 rounded-lg bg-[#B80000] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#7A0404] cursor-pointer"
-                    >
-                      عرض جميع المنتجات
-                    </button>
+                  <div className="space-y-8">
+                    <div className="rounded-2xl border border-dashed border-[#D6C9BE] bg-white px-6 py-12 text-center">
+                      <p className="font-display text-base sm:text-lg font-bold text-[#1E0303]">
+                        {isClosedLimitedModeForCustomer &&
+                        visibleProducts.length === 0 &&
+                        !searchQuery.trim()
+                          ? 'لا توجد أصناف متاحة حالياً في العروض الخاصة أو الخضار والفواكه'
+                          : selectedCategoryId === 'cat-special'
+                            ? 'قسم العروض الخاصة جاهز!'
+                            : searchQuery.trim()
+                              ? `لم نجد تطابقاً تاماً لعبارة «${searchQuery.trim()}»`
+                              : 'لا توجد أصناف مطابقة للفلاتر الحالية'}
+                      </p>
+                      <p className="mt-1.5 text-sm text-[#7D6660]">
+                        {isClosedLimitedModeForCustomer &&
+                        visibleProducts.length === 0 &&
+                        !searchQuery.trim()
+                          ? 'العروض العامة مغلقة حالياً — ترقّبوا إضافة أصناف العروض الخاصة والخضار والفواكه قريباً!'
+                          : selectedCategoryId === 'cat-special'
+                            ? isAdminUnlocked
+                              ? 'يمكنك نقل أي منتج إلى قسم «العروض الخاصة» عبر زر «تعديل» على المنتج أو إضافة منتج جديد من لوحة الإدارة.'
+                              : 'ترقّبوا أقوى العروض الخاصة هنا قريباً!'
+                            : alternativeMatches.length > 0
+                              ? 'لكن إليك بدائل حقيقية مشابهة متوفرة حالياً في عمران مول بالأسفل (ليست مطابقة تماماً).'
+                              : 'جرّب البحث بكلمة أخرى أو تصفّح جميع الأقسام المتاحة.'}
+                      </p>
+                      <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                        {!(isClosedLimitedModeForCustomer && visibleProducts.length === 0 && !searchQuery.trim()) && (
+                          <button
+                            type="button"
+                            onClick={handleResetAllFilters}
+                            className="rounded-lg bg-[#B80000] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#7A0404] cursor-pointer"
+                          >
+                            عرض جميع المنتجات
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setIsAssistantOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6DDD5] bg-[#FAF6F2] px-4 py-2.5 text-sm font-bold text-[#1E0303] hover:border-[#B80000] cursor-pointer"
+                        >
+                          <Sparkles className="h-4 w-4 text-[#B80000]" />
+                          <span>اسأل مساعد عمران مول الذكي</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {alternativeMatches.length > 0 && (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 pb-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="h-6 w-1.5 rounded-full bg-[#0369A1]" aria-hidden="true" />
+                            <h3 className="font-display text-lg sm:text-xl font-extrabold text-[#1E0303]">
+                              بدائل مقترحة ومنتجات مشابهة
+                            </h3>
+                          </div>
+                          <span className="text-xs font-semibold text-[#0369A1]">
+                            منتجات حقيقية متوفرة حالياً — قد تختلف عن طلبك
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:gap-6">
+                          {alternativeMatches.map(({ product, reason, matchPercent }) => (
+                            <ProductCard
+                              key={product.id}
+                              product={product}
+                              categoryName={categoryMap.get(product.categoryId) || 'منتجات متنوعة'}
+                              currency={settings.currency}
+                              storeName={settings.storeName}
+                              publicUrl={settings.publicUrl}
+                              isFavorite={favoriteIdSet.has(product.id)}
+                              onToggleFavorite={handleToggleFavorite}
+                              suggestionBadge={reason}
+                              similarityPercent={matchPercent}
+                              onSelect={(p) => handleOpenProductFromSearch(p, true)}
+                              onQuickEdit={isAdminUnlocked ? (p) => setQuickEditProduct(p) : undefined}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : shouldGroupByCategory ? (
                   <div className="space-y-10">
@@ -1828,7 +2986,11 @@ export default function App() {
                                 product={product}
                                 categoryName={section.name}
                                 currency={settings.currency}
-                                onSelect={setSelectedProduct}
+                                storeName={settings.storeName}
+                                publicUrl={settings.publicUrl}
+                                isFavorite={favoriteIdSet.has(product.id)}
+                                onToggleFavorite={handleToggleFavorite}
+                                onSelect={(p) => handleOpenProductFromSearch(p, false)}
                                 onQuickEdit={isAdminUnlocked ? (p) => setQuickEditProduct(p) : undefined}
                                 isReorderMode={ownerReordering}
                                 reorderPosition={ownerReordering ? idx + 1 : undefined}
@@ -1862,45 +3024,84 @@ export default function App() {
                     })}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:gap-6">
-                    {filteredProducts.map((product, idx) => {
-                      const visibleIds = filteredProducts.map((p) => p.id);
-                      const ownerReordering = isAdminUnlocked && isReorderMode && reorderScope === 'items';
-                      return (
-                        <ProductCard
-                          key={product.id}
-                          product={product}
-                          categoryName={categoryMap.get(product.categoryId) || 'منتجات متنوعة'}
-                          currency={settings.currency}
-                          onSelect={setSelectedProduct}
-                          onQuickEdit={isAdminUnlocked ? (p) => setQuickEditProduct(p) : undefined}
-                          isReorderMode={ownerReordering}
-                          reorderPosition={ownerReordering ? idx + 1 : undefined}
-                          canMovePrev={idx > 0}
-                          canMoveNext={idx < filteredProducts.length - 1}
-                          onMovePrev={() => handleMoveProductRelative(product.id, 'prev', visibleIds)}
-                          onMoveNext={() => handleMoveProductRelative(product.id, 'next', visibleIds)}
-                          isDragOver={dragOverProductId === product.id && dragProductId !== product.id}
-                          onDragStart={() => setDragProductId(product.id)}
-                          onDragOver={() => {
-                            if (dragProductId && dragProductId !== product.id) {
-                              setDragOverProductId(product.id);
-                            }
-                          }}
-                          onDrop={() => {
-                            if (dragProductId && dragProductId !== product.id) {
-                              handleReorderProduct(dragProductId, product.id);
-                            }
-                            setDragProductId(null);
-                            setDragOverProductId(null);
-                          }}
-                          onDragEnd={() => {
-                            setDragProductId(null);
-                            setDragOverProductId(null);
-                          }}
-                        />
-                      );
-                    })}
+                  <div className="space-y-10">
+                    <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:gap-6">
+                      {filteredProducts.map((product, idx) => {
+                        const visibleIds = filteredProducts.map((p) => p.id);
+                        const ownerReordering = isAdminUnlocked && isReorderMode && reorderScope === 'items';
+                        const matchInfo = searchQuery.trim() ? matchMetaMap.get(product.id) : undefined;
+                        return (
+                          <ProductCard
+                            key={product.id}
+                            product={product}
+                            categoryName={categoryMap.get(product.categoryId) || 'منتجات متنوعة'}
+                            currency={settings.currency}
+                            storeName={settings.storeName}
+                            publicUrl={settings.publicUrl}
+                            isFavorite={favoriteIdSet.has(product.id)}
+                            onToggleFavorite={handleToggleFavorite}
+                            suggestionBadge={matchInfo?.isFuzzy ? matchInfo.reason : undefined}
+                            onSelect={(p) => handleOpenProductFromSearch(p, Boolean(searchQuery.trim()))}
+                            onQuickEdit={isAdminUnlocked ? (p) => setQuickEditProduct(p) : undefined}
+                            isReorderMode={ownerReordering}
+                            reorderPosition={ownerReordering ? idx + 1 : undefined}
+                            canMovePrev={idx > 0}
+                            canMoveNext={idx < filteredProducts.length - 1}
+                            onMovePrev={() => handleMoveProductRelative(product.id, 'prev', visibleIds)}
+                            onMoveNext={() => handleMoveProductRelative(product.id, 'next', visibleIds)}
+                            isDragOver={dragOverProductId === product.id && dragProductId !== product.id}
+                            onDragStart={() => setDragProductId(product.id)}
+                            onDragOver={() => {
+                              if (dragProductId && dragProductId !== product.id) {
+                                setDragOverProductId(product.id);
+                              }
+                            }}
+                            onDrop={() => {
+                              if (dragProductId && dragProductId !== product.id) {
+                                handleReorderProduct(dragProductId, product.id);
+                              }
+                              setDragProductId(null);
+                              setDragOverProductId(null);
+                            }}
+                            onDragEnd={() => {
+                              setDragProductId(null);
+                              setDragOverProductId(null);
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {searchQuery.trim() && alternativeMatches.length > 0 && (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 pb-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="h-6 w-1.5 rounded-full bg-[#0369A1]" aria-hidden="true" />
+                            <h3 className="font-display text-base sm:text-lg font-extrabold text-[#1E0303]">
+                              منتجات مشابهة وبدائل قد تهمك
+                            </h3>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:gap-6">
+                          {alternativeMatches.map(({ product, reason, matchPercent }) => (
+                            <ProductCard
+                              key={product.id}
+                              product={product}
+                              categoryName={categoryMap.get(product.categoryId) || 'منتجات متنوعة'}
+                              currency={settings.currency}
+                              storeName={settings.storeName}
+                              publicUrl={settings.publicUrl}
+                              isFavorite={favoriteIdSet.has(product.id)}
+                              onToggleFavorite={handleToggleFavorite}
+                              suggestionBadge={reason}
+                              similarityPercent={matchPercent}
+                              onSelect={(p) => handleOpenProductFromSearch(p, true)}
+                              onQuickEdit={isAdminUnlocked ? (p) => setQuickEditProduct(p) : undefined}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
@@ -1964,31 +3165,33 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-6 text-xs font-medium text-[#E6DDD5]">
-            {!hideOffersForCustomer && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => handleSelectStoreTab('magazine')}
-                  className="hover:text-[#FDE047] transition-colors cursor-pointer"
-                >
-                  مجلة عروض عمران مول
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectStoreTab('products')}
-                  className="hover:text-[#FDE047] transition-colors cursor-pointer"
-                >
-                  المنتجات والأقسام
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsQrModalOpen(true)}
-                  className="hover:text-[#FDE047] transition-colors cursor-pointer"
-                >
-                  رمز QR
-                </button>
-              </>
+            {!isClosedLimitedModeForCustomer && (
+              <button
+                type="button"
+                onClick={() => handleSelectStoreTab('magazine')}
+                className="hover:text-[#FDE047] transition-colors cursor-pointer"
+              >
+                مجلة عروض عمران مول
+              </button>
             )}
+            <button
+              type="button"
+              onClick={() =>
+                isClosedLimitedModeForCustomer
+                  ? handleScrollToSection('catalog')
+                  : handleSelectStoreTab('products')
+              }
+              className="hover:text-[#FDE047] transition-colors cursor-pointer"
+            >
+              {isClosedLimitedModeForCustomer ? 'العروض الخاصة والخضار والفواكه' : 'المنتجات والأقسام'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsQrModalOpen(true)}
+              className="hover:text-[#FDE047] transition-colors cursor-pointer"
+            >
+              رمز QR
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -2010,9 +3213,46 @@ export default function App() {
           selectedProduct ? categoryMap.get(selectedProduct.categoryId) || 'منتجات متنوعة' : ''
         }
         currency={settings.currency}
-        offerWindowText={offerWindowText}
+        storeName={settings.storeName}
+        publicUrl={settings.publicUrl}
+        isFavorite={selectedProduct ? favoriteIdSet.has(selectedProduct.id) : false}
+        onToggleFavorite={handleToggleFavorite}
+        onAddToShoppingList={(prod, qty) =>
+          handleAddToShoppingList({ label: prod.name, product: prod, quantity: qty })
+        }
+        relatedMatches={selectedProductRelated}
+        onSelectProduct={(p) => handleOpenProductFromSearch(p, true)}
+        offerWindowText={isClosedLimitedModeForCustomer ? '' : offerWindowText}
         onClose={() => setSelectedProduct(null)}
       />
+
+      {/* Emran Mall Smart Assistant Floating Widget */}
+      {activeView === 'storefront' && (
+        <SmartAssistantWidget
+          isOpen={isAssistantOpen}
+          onToggleOpen={setIsAssistantOpen}
+          products={visibleProducts}
+          categoryMap={categoryMap}
+          currency={settings.currency}
+          storeName={settings.storeName}
+          shoppingList={shoppingList}
+          onAddToShoppingList={handleAddToShoppingList}
+          onUpdateShoppingQuantity={handleUpdateShoppingQuantity}
+          onToggleShoppingItem={handleToggleShoppingItem}
+          onRemoveShoppingItem={handleRemoveShoppingItem}
+          onClearShoppingList={handleClearShoppingList}
+          onSelectProduct={handleOpenProductFromSearch}
+          onChannelUsed={handleRecordChannel}
+          onFallbackSearch={(q) => {
+            setStoreTab('products');
+            setSearchQuery(q);
+            handleSubmitSmartSearch(q, 'text');
+            window.setTimeout(() => {
+              document.getElementById('categories-bar')?.scrollIntoView({ behavior: 'smooth' });
+            }, 80);
+          }}
+        />
+      )}
 
       {/* Owner-only Quick Edit Modal from Storefront */}
       {isAdminUnlocked && (
@@ -2020,7 +3260,11 @@ export default function App() {
           isOpen={quickEditProduct !== null}
           editingProduct={quickEditProduct}
           categories={categories}
+          allProducts={products}
           knownBranches={knownBranches}
+          savedCountLabels={savedCountLabels}
+          onSaveCountLabel={handleSaveCountLabel}
+          onRemoveSavedCountLabel={handleRemoveSavedCountLabel}
           currency={settings.currency}
           onClose={() => setQuickEditProduct(null)}
           onSave={(updated) => {

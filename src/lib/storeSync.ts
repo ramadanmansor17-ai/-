@@ -12,13 +12,37 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { Category, DailyVisit, OfferFlyer, Product, StoreSettings } from '../types';
+import type {
+  Category,
+  DailySearchStats,
+  DailyVisit,
+  OfferFlyer,
+  Product,
+  ProductSearchStat,
+  SearchChannel,
+  SearchQueryStat,
+  SellingMethod,
+  StoreSettings,
+} from '../types';
 import { DEFAULT_SETTINGS } from '../data/seed';
-import { normalizeBranchList, resolvePublicStoreUrl } from '../utils/storage';
+import { getReviewedSellingMethod } from '../data/sellingMethodsSeed';
+import {
+  isBundleCountApplicable,
+  isValidSellingMethod,
+  normalizePriceBaseGrams,
+  normalizeSellingUnitCount,
+  normalizeSellingUnitCountLabel,
+} from '../utils/sellingMethod';
+import {
+  normalizeBranchList,
+  normalizeSavedCountLabels,
+  resolvePublicStoreUrl,
+} from '../utils/storage';
 import { normalizeOfferDateTime } from '../utils/offerTimer';
 import {
   db,
@@ -68,6 +92,7 @@ function ensureValidId(id: string, prefix: string): string {
 
 function sanitizeSettingsPayload(settings: StoreSettings): DocumentData {
   const branches = normalizeBranchList(settings.branches, 20);
+  const savedCountLabels = normalizeSavedCountLabels(settings.savedCountLabels, 30);
   const payload: DocumentData = {
     storeName: clampStr(settings.storeName, 120, 'عمران مول') || 'عمران مول',
     storeSubtitle: clampStr(settings.storeSubtitle, 120, 'Emran mall'),
@@ -87,6 +112,9 @@ function sanitizeSettingsPayload(settings: StoreSettings): DocumentData {
   };
   if (branches.length > 0) {
     payload.branches = branches;
+  }
+  if (savedCountLabels.length > 0) {
+    payload.savedCountLabels = savedCountLabels;
   }
   return payload;
 }
@@ -137,11 +165,62 @@ function sanitizeProductPayload(
     payload.oldPrice = deleteField();
   }
 
+  if (isValidSellingMethod(product.sellingMethod)) {
+    payload.sellingMethod = product.sellingMethod;
+  } else if (forUpdate) {
+    payload.sellingMethod = deleteField();
+  }
+
+  if (
+    product.sellingMethod === 'other' &&
+    typeof product.customSellingUnit === 'string' &&
+    product.customSellingUnit.trim().length > 0
+  ) {
+    payload.customSellingUnit = clampStr(product.customSellingUnit, 60);
+  } else if (forUpdate) {
+    payload.customSellingUnit = deleteField();
+  }
+
+  if (typeof product.hideSellingMethodFromCustomer === 'boolean') {
+    payload.hideSellingMethodFromCustomer = product.hideSellingMethodFromCustomer;
+  } else if (forUpdate) {
+    payload.hideSellingMethodFromCustomer = deleteField();
+  }
+
+  const subKiloGrams =
+    product.sellingMethod === 'kg' ? normalizePriceBaseGrams(product.priceBaseGrams) : undefined;
+  if (subKiloGrams !== undefined) {
+    payload.priceBaseGrams = subKiloGrams;
+  } else if (forUpdate) {
+    payload.priceBaseGrams = deleteField();
+  }
+
+  const bundleCount =
+    (!product.sellingMethod || isBundleCountApplicable(product.sellingMethod))
+      ? normalizeSellingUnitCount(product.sellingUnitCount)
+      : undefined;
+  if (bundleCount !== undefined) {
+    payload.sellingUnitCount = bundleCount;
+  } else if (forUpdate) {
+    payload.sellingUnitCount = deleteField();
+  }
+
+  const bundleCountLabel =
+    !product.sellingMethod || isBundleCountApplicable(product.sellingMethod)
+      ? normalizeSellingUnitCountLabel(product.sellingUnitCountLabel)
+      : undefined;
+  if (bundleCountLabel !== undefined) {
+    payload.sellingUnitCountLabel = bundleCountLabel;
+  } else if (forUpdate) {
+    payload.sellingUnitCountLabel = deleteField();
+  }
+
   const optionalStrings: Array<[keyof Product, number]> = [
     ['unit', 80],
     ['description', 1000],
     ['origin', 120],
     ['weight', 120],
+    ['brand', 100],
     ['offerStartDate', 20],
     ['offerEndDate', 20],
   ];
@@ -160,11 +239,49 @@ function sanitizeProductPayload(
     payload.needsDetails = deleteField();
   }
 
+  if (typeof product.hideFromSearch === 'boolean') {
+    payload.hideFromSearch = product.hideFromSearch;
+  } else if (forUpdate) {
+    payload.hideFromSearch = deleteField();
+  }
+
   const availableBranches = normalizeBranchList(product.availableBranches, 10);
   if (availableBranches.length > 0) {
     payload.availableBranches = availableBranches;
   } else if (forUpdate) {
     payload.availableBranches = deleteField();
+  }
+
+  const aliases = Array.isArray(product.aliases)
+    ? Array.from(
+        new Set(
+          product.aliases
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim().slice(0, 100))
+            .filter(Boolean)
+        )
+      ).slice(0, 20)
+    : [];
+  if (aliases.length > 0) {
+    payload.aliases = aliases;
+  } else if (forUpdate) {
+    payload.aliases = deleteField();
+  }
+
+  const relatedProductIds = Array.isArray(product.relatedProductIds)
+    ? Array.from(
+        new Set(
+          product.relatedProductIds
+            .filter((s): s is string => typeof s === 'string' && ID_PATTERN.test(s.trim()))
+            .map((s) => s.trim().slice(0, 100))
+            .filter((rid) => rid !== id)
+        )
+      ).slice(0, 12)
+    : [];
+  if (relatedProductIds.length > 0) {
+    payload.relatedProductIds = relatedProductIds;
+  } else if (forUpdate) {
+    payload.relatedProductIds = deleteField();
   }
 
   return payload;
@@ -209,6 +326,7 @@ function mapDocToSettings(data: DocumentData): StoreSettings {
         ? data.closedMessage
         : 'الرجاء الانتظار لحين وضع العروض',
     branches: normalizeBranchList(data.branches, 20),
+    savedCountLabels: normalizeSavedCountLabels(data.savedCountLabels, 30),
     offerStartAt:
       'offerStartAt' in data && typeof data.offerStartAt === 'string'
         ? normalizeOfferDateTime(data.offerStartAt)
@@ -291,6 +409,37 @@ export function subscribeProducts(
           price: typeof data.price === 'number' ? data.price : 0,
           oldPrice: typeof data.oldPrice === 'number' ? data.oldPrice : undefined,
           categoryId: typeof data.categoryId === 'string' ? data.categoryId : '',
+          sellingMethod: isValidSellingMethod(data.sellingMethod)
+            ? data.sellingMethod
+            : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : d.id),
+          customSellingUnit:
+            typeof data.customSellingUnit === 'string' && data.customSellingUnit.trim()
+              ? data.customSellingUnit.trim()
+              : undefined,
+          hideSellingMethodFromCustomer:
+            typeof data.hideSellingMethodFromCustomer === 'boolean'
+              ? data.hideSellingMethodFromCustomer
+              : undefined,
+          priceBaseGrams:
+            isValidSellingMethod(data.sellingMethod) && data.sellingMethod === 'kg'
+              ? normalizePriceBaseGrams(data.priceBaseGrams)
+              : undefined,
+          sellingUnitCount: (() => {
+            const method = isValidSellingMethod(data.sellingMethod)
+              ? data.sellingMethod
+              : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : d.id);
+            return !method || isBundleCountApplicable(method)
+              ? normalizeSellingUnitCount(data.sellingUnitCount)
+              : undefined;
+          })(),
+          sellingUnitCountLabel: (() => {
+            const method = isValidSellingMethod(data.sellingMethod)
+              ? data.sellingMethod
+              : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : d.id);
+            return !method || isBundleCountApplicable(method)
+              ? normalizeSellingUnitCountLabel(data.sellingUnitCountLabel)
+              : undefined;
+          })(),
           unit: typeof data.unit === 'string' ? data.unit : undefined,
           description: typeof data.description === 'string' ? data.description : undefined,
           origin: typeof data.origin === 'string' ? data.origin : undefined,
@@ -302,6 +451,20 @@ export function subscribeProducts(
             const list = normalizeBranchList(data.availableBranches, 10);
             return list.length > 0 ? list : undefined;
           })(),
+          brand: typeof data.brand === 'string' && data.brand.trim() ? data.brand.trim() : undefined,
+          aliases: Array.isArray(data.aliases)
+            ? data.aliases
+                .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x) => x.trim())
+                .slice(0, 20)
+            : undefined,
+          relatedProductIds: Array.isArray(data.relatedProductIds)
+            ? data.relatedProductIds
+                .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x) => x.trim())
+                .slice(0, 12)
+            : undefined,
+          hideFromSearch: typeof data.hideFromSearch === 'boolean' ? data.hideFromSearch : undefined,
           isActive: Boolean(data.isActive),
           isSpecialOffer: Boolean(data.isSpecialOffer),
           isNew: Boolean(data.isNew),
@@ -321,6 +484,159 @@ export function subscribeProducts(
         return;
       }
       handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+const CLOSED_ALLOWED_CATEGORY_IDS = ['cat-special', 'cat-produce'];
+
+function mapDocToProduct(idFallback: string, data: DocumentData): Product {
+  return {
+    id: typeof data.id === 'string' ? data.id : idFallback,
+    imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+    fallbackKind: data.fallbackKind,
+    name: typeof data.name === 'string' ? data.name : '',
+    price: typeof data.price === 'number' ? data.price : 0,
+    oldPrice: typeof data.oldPrice === 'number' ? data.oldPrice : undefined,
+    categoryId: typeof data.categoryId === 'string' ? data.categoryId : '',
+    sellingMethod: isValidSellingMethod(data.sellingMethod)
+      ? data.sellingMethod
+      : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : idFallback),
+    customSellingUnit:
+      typeof data.customSellingUnit === 'string' && data.customSellingUnit.trim()
+        ? data.customSellingUnit.trim()
+        : undefined,
+    hideSellingMethodFromCustomer:
+      typeof data.hideSellingMethodFromCustomer === 'boolean'
+        ? data.hideSellingMethodFromCustomer
+        : undefined,
+    priceBaseGrams:
+      isValidSellingMethod(data.sellingMethod) && data.sellingMethod === 'kg'
+        ? normalizePriceBaseGrams(data.priceBaseGrams)
+        : undefined,
+    sellingUnitCount: (() => {
+      const method = isValidSellingMethod(data.sellingMethod)
+        ? data.sellingMethod
+        : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : idFallback);
+      return !method || isBundleCountApplicable(method)
+        ? normalizeSellingUnitCount(data.sellingUnitCount)
+        : undefined;
+    })(),
+    sellingUnitCountLabel: (() => {
+      const method = isValidSellingMethod(data.sellingMethod)
+        ? data.sellingMethod
+        : getReviewedSellingMethod(typeof data.id === 'string' ? data.id : idFallback);
+      return !method || isBundleCountApplicable(method)
+        ? normalizeSellingUnitCountLabel(data.sellingUnitCountLabel)
+        : undefined;
+    })(),
+    unit: typeof data.unit === 'string' ? data.unit : undefined,
+    description: typeof data.description === 'string' ? data.description : undefined,
+    origin: typeof data.origin === 'string' ? data.origin : undefined,
+    weight: typeof data.weight === 'string' ? data.weight : undefined,
+    offerStartDate:
+      typeof data.offerStartDate === 'string' ? data.offerStartDate : undefined,
+    offerEndDate: typeof data.offerEndDate === 'string' ? data.offerEndDate : undefined,
+    availableBranches: (() => {
+      const list = normalizeBranchList(data.availableBranches, 10);
+      return list.length > 0 ? list : undefined;
+    })(),
+    brand: typeof data.brand === 'string' && data.brand.trim() ? data.brand.trim() : undefined,
+    aliases: Array.isArray(data.aliases)
+      ? data.aliases
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+          .slice(0, 20)
+      : undefined,
+    relatedProductIds: Array.isArray(data.relatedProductIds)
+      ? data.relatedProductIds
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+          .slice(0, 12)
+      : undefined,
+    hideFromSearch: typeof data.hideFromSearch === 'boolean' ? data.hideFromSearch : undefined,
+    isActive: Boolean(data.isActive),
+    isSpecialOffer: Boolean(data.isSpecialOffer),
+    isNew: Boolean(data.isNew),
+    needsDetails: typeof data.needsDetails === 'boolean' ? data.needsDetails : undefined,
+    createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+    updatedAt:
+      data.updatedAt && typeof data.updatedAt.toDate === 'function'
+        ? data.updatedAt.toDate().toISOString()
+        : new Date().toISOString(),
+  };
+}
+
+export function subscribeLimitedCategoriesWhenClosed(
+  onData: (categories: Category[]) => void,
+  onError?: () => void
+): Unsubscribe {
+  const path = 'categories';
+  const q = query(
+    collection(db, path),
+    where('id', 'in', CLOSED_ALLOWED_CATEGORY_IDS),
+    limit(10)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            sortOrder: typeof data.sortOrder === 'number' ? data.sortOrder : 9999,
+            category: {
+              id: typeof data.id === 'string' ? data.id : d.id,
+              name: typeof data.name === 'string' ? data.name : '',
+              createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+            } satisfies Category,
+          };
+        })
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((entry) => entry.category);
+      onData(list);
+    },
+    (error) => {
+      if (isPermissionDeniedError(error)) {
+        onError?.();
+        return;
+      }
+      onError?.();
+    }
+  );
+}
+
+export function subscribeLimitedProductsWhenClosed(
+  onData: (products: Product[]) => void,
+  onError?: () => void
+): Unsubscribe {
+  const path = 'products';
+  const q = query(
+    collection(db, path),
+    where('categoryId', 'in', CLOSED_ALLOWED_CATEGORY_IDS),
+    limit(300)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            sortOrder: typeof data.sortOrder === 'number' ? data.sortOrder : 999999,
+            product: mapDocToProduct(d.id, data),
+          };
+        })
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((entry) => entry.product);
+      onData(list);
+    },
+    (error) => {
+      if (isPermissionDeniedError(error)) {
+        onError?.();
+        return;
+      }
+      onError?.();
     }
   );
 }
@@ -470,6 +786,36 @@ export async function saveProductsOrderCloud(products: Product[]): Promise<void>
       slice.forEach((p, offset) => {
         const id = ensureValidId(p.id, 'prod');
         batch.set(doc(db, 'products', id), sanitizeProductPayload(p, i + offset, false));
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateProductSellingMethodsBatchCloud(
+  updates: Array<{ id: string; sellingMethod: SellingMethod; customSellingUnit?: string }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const path = 'products';
+  try {
+    const chunkSize = 150;
+    for (let i = 0; i < updates.length; i += chunkSize) {
+      const slice = updates.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      slice.forEach((entry) => {
+        const id = ensureValidId(entry.id, 'prod');
+        const payload: DocumentData = {
+          sellingMethod: entry.sellingMethod,
+          updatedAt: serverTimestamp(),
+        };
+        if (entry.sellingMethod === 'other' && entry.customSellingUnit?.trim()) {
+          payload.customSellingUnit = clampStr(entry.customSellingUnit, 60);
+        } else {
+          payload.customSellingUnit = deleteField();
+        }
+        batch.update(doc(db, 'products', id), payload);
       });
       await batch.commit();
     }
@@ -690,4 +1036,202 @@ export async function fetchDailyVisits(maxDays = 60): Promise<DailyVisit[]> {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+// ==================== SEARCH ANALYTICS (NO PII) ====================
+
+function hashQueryKey(normalized: string): string {
+  // Deterministic FNV-1a 64-bit hex-ish ID compatible with ^[a-zA-Z0-9_-]+$
+  let h1 = 0xdeadbeef ^ normalized.length;
+  let h2 = 0x41c6ce57 ^ normalized.length;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `q_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+}
+
+const CHANNEL_FIELD_MAP: Record<SearchChannel, 'textCount' | 'voiceCount' | 'imageCount' | 'assistantCount'> = {
+  text: 'textCount',
+  voice: 'voiceCount',
+  image: 'imageCount',
+  assistant: 'assistantCount',
+};
+
+export async function recordSearchChannelUsage(
+  dateKey: string,
+  channel: SearchChannel
+): Promise<void> {
+  if (!DATE_KEY_PATTERN.test(dateKey)) return;
+  const field = CHANNEL_FIELD_MAP[channel];
+  const ref = doc(db, 'searchStats', dateKey);
+  try {
+    await updateDoc(ref, {
+      [field]: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'not-found') {
+      try {
+        await setDoc(ref, {
+          date: dateKey,
+          textCount: channel === 'text' ? 1 : 0,
+          voiceCount: channel === 'voice' ? 1 : 0,
+          imageCount: channel === 'image' ? 1 : 0,
+          assistantCount: channel === 'assistant' ? 1 : 0,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore race/permission errors on best-effort analytics
+      }
+    }
+  }
+}
+
+export async function recordSearchQueryStat(
+  rawQuery: string,
+  normalizedQuery: string,
+  hadZeroResults: boolean,
+  channel: SearchChannel
+): Promise<void> {
+  const cleanDisplay = rawQuery.trim().slice(0, 80);
+  const cleanNorm = normalizedQuery.trim().slice(0, 80);
+  if (cleanDisplay.length < 2 || cleanNorm.length < 2) return;
+
+  const queryId = hashQueryKey(cleanNorm);
+  const ref = doc(db, 'searchQueries', queryId);
+  try {
+    const updatePayload: DocumentData = {
+      count: increment(1),
+      lastChannel: channel,
+      updatedAt: serverTimestamp(),
+    };
+    if (hadZeroResults) {
+      updatePayload.zeroResultCount = increment(1);
+    }
+    await updateDoc(ref, updatePayload);
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'not-found') {
+      try {
+        await setDoc(ref, {
+          id: queryId,
+          query: cleanDisplay,
+          count: 1,
+          zeroResultCount: hadZeroResults ? 1 : 0,
+          lastChannel: channel,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore race/permission errors on best-effort analytics
+      }
+    }
+  }
+}
+
+export async function recordProductSearchSelection(product: Product): Promise<void> {
+  const id = ensureValidId(product.id, 'prod');
+  const name = clampStr(product.name, 200, 'منتج') || 'منتج';
+  const ref = doc(db, 'productSearches', id);
+  try {
+    await updateDoc(ref, {
+      name,
+      count: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'not-found') {
+      try {
+        await setDoc(ref, {
+          productId: id,
+          name,
+          count: 1,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore race/permission errors on best-effort analytics
+      }
+    }
+  }
+}
+
+export async function fetchSearchAnalytics(): Promise<{
+  dailyStats: DailySearchStats[];
+  topQueries: SearchQueryStat[];
+  zeroResultQueries: SearchQueryStat[];
+  topProducts: ProductSearchStat[];
+}> {
+  try {
+    const [statsSnap, queriesSnap, productsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'searchStats'), orderBy('date', 'desc'), limit(30))),
+      getDocs(query(collection(db, 'searchQueries'), orderBy('count', 'desc'), limit(60))),
+      getDocs(query(collection(db, 'productSearches'), orderBy('count', 'desc'), limit(20))),
+    ]);
+
+    const dailyStats: DailySearchStats[] = statsSnap.docs.map((d) => {
+      const data = d.data();
+      return {
+        date: typeof data.date === 'string' ? data.date : d.id,
+        textCount: typeof data.textCount === 'number' ? data.textCount : 0,
+        voiceCount: typeof data.voiceCount === 'number' ? data.voiceCount : 0,
+        imageCount: typeof data.imageCount === 'number' ? data.imageCount : 0,
+        assistantCount: typeof data.assistantCount === 'number' ? data.assistantCount : 0,
+        updatedAt:
+          data.updatedAt && typeof data.updatedAt.toDate === 'function'
+            ? data.updatedAt.toDate().toISOString()
+            : undefined,
+      };
+    });
+
+    const allQueries: SearchQueryStat[] = queriesSnap.docs.map((d) => {
+      const data = d.data();
+      const ch = data.lastChannel;
+      const safeChannel: SearchChannel =
+        ch === 'voice' || ch === 'image' || ch === 'assistant' ? ch : 'text';
+      return {
+        id: typeof data.id === 'string' ? data.id : d.id,
+        query: typeof data.query === 'string' ? data.query : '',
+        count: typeof data.count === 'number' ? data.count : 0,
+        zeroResultCount: typeof data.zeroResultCount === 'number' ? data.zeroResultCount : 0,
+        lastChannel: safeChannel,
+        updatedAt:
+          data.updatedAt && typeof data.updatedAt.toDate === 'function'
+            ? data.updatedAt.toDate().toISOString()
+            : undefined,
+      };
+    });
+
+    const zeroResultQueries = allQueries
+      .filter((q) => q.zeroResultCount > 0)
+      .sort((a, b) => b.zeroResultCount - a.zeroResultCount)
+      .slice(0, 15);
+
+    const topProducts: ProductSearchStat[] = productsSnap.docs.map((d) => {
+      const data = d.data();
+      return {
+        productId: typeof data.productId === 'string' ? data.productId : d.id,
+        name: typeof data.name === 'string' ? data.name : '',
+        count: typeof data.count === 'number' ? data.count : 0,
+        updatedAt:
+          data.updatedAt && typeof data.updatedAt.toDate === 'function'
+            ? data.updatedAt.toDate().toISOString()
+            : undefined,
+      };
+    });
+
+    return {
+      dailyStats,
+      topQueries: allQueries.slice(0, 20),
+      zeroResultQueries,
+      topProducts,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'searchStats');
+  }
+}
+
 

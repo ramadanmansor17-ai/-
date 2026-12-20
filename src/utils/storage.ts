@@ -12,6 +12,8 @@ import {
   INITIAL_PRODUCTS,
   OFFER_FLYERS,
 } from '../data/seed';
+import { getReviewedSellingMethod } from '../data/sellingMethodsSeed';
+import { isValidSellingMethod } from './sellingMethod';
 
 const STORAGE_KEYS = {
   products: 'emran_mall_products_v8',
@@ -55,7 +57,13 @@ export function safeWrite<T>(key: string, value: T): boolean {
 
 export function loadProducts(): Product[] {
   const stored = safeRead<Product[] | null>(STORAGE_KEYS.products, null);
-  if (Array.isArray(stored)) return stored;
+  if (Array.isArray(stored)) {
+    return stored.map((product) => {
+      if (isValidSellingMethod(product.sellingMethod)) return product;
+      const reviewed = getReviewedSellingMethod(product.id);
+      return reviewed ? { ...product, sellingMethod: reviewed } : product;
+    });
+  }
   return INITIAL_PRODUCTS;
 }
 
@@ -71,6 +79,24 @@ function ensureSpecialCategoryFirst(list: Category[]): Category[] {
   );
   if (exists) return list;
   return [specialDef, ...list];
+}
+
+export function isSpecialOffersCategory(cat: Pick<Category, 'id' | 'name'>): boolean {
+  const normName = cat.name.trim();
+  return cat.id === 'cat-special' || normName === 'العروض الخاصة';
+}
+
+export function isProduceCategory(cat: Pick<Category, 'id' | 'name'>): boolean {
+  const normName = cat.name.trim();
+  return (
+    cat.id === 'cat-produce' ||
+    normName === 'الخضار والفواكه' ||
+    normName === 'خضار وفواكه'
+  );
+}
+
+export function isAllowedCategoryWhenClosed(cat: Pick<Category, 'id' | 'name'>): boolean {
+  return isSpecialOffersCategory(cat) || isProduceCategory(cat);
 }
 
 export function loadCategories(): Category[] {
@@ -292,6 +318,39 @@ export function collectKnownBranches(settingsBranches?: string[], products: Prod
     }
   }
   return normalizeBranchList(combined, 20);
+}
+
+export function normalizeSavedCountLabel(label: string): string {
+  return label.replace(/\s+/g, ' ').trim().slice(0, 60);
+}
+
+export function normalizeSavedCountLabels(list?: unknown, maxCount = 30): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = normalizeSavedCountLabel(raw);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function collectKnownCountLabels(
+  settingsLabels?: string[],
+  products: Product[] = []
+): string[] {
+  const combined: string[] = [];
+  if (Array.isArray(settingsLabels)) combined.push(...settingsLabels);
+  for (const p of products) {
+    if (typeof p.sellingUnitCountLabel === 'string' && p.sellingUnitCountLabel.trim()) {
+      combined.push(p.sellingUnitCountLabel);
+    }
+  }
+  return normalizeSavedCountLabels(combined, 30);
 }
 
 /**

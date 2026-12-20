@@ -1,5 +1,6 @@
 import type { Category, OfferFlyer, Product, StoreSettings } from '../types';
 import { DEFAULT_OFFER_END_AT, DEFAULT_OFFER_START_AT } from '../utils/offerTimer';
+import { getReviewedSellingMethod } from './sellingMethodsSeed';
 
 export type { OfferFlyer };
 
@@ -252,6 +253,7 @@ function makeOffer(
     categoryId,
     fallbackKind,
     imageUrl: imageSlug ? `/assets/offers/${imageSlug}.jpg` : '',
+    sellingMethod: extra?.sellingMethod ?? getReviewedSellingMethod(id),
     unit: unit || undefined,
     weight: extra?.weight,
     origin: extra?.origin,

@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, GripVertical, MapPin, Pencil } from 'lucide-react';
+import { ChevronLeft, ChevronRight, GripVertical, Heart, MapPin, Pencil, Share2 } from 'lucide-react';
 import type { Product } from '../types';
 import {
   formatBranchAvailabilityLabel,
@@ -6,12 +6,26 @@ import {
   formatShortArabicDate,
   getDiscountPercent,
 } from '../utils/storage';
+import { buildProductWhatsAppUrl } from '../utils/smartSearch';
+import {
+  formatCountPhrase,
+  formatSellingUnitWithCount,
+  getEffectiveSellingUnitCount,
+  isSubKiloOffer,
+  isValidSellingMethod,
+} from '../utils/sellingMethod';
 import { ProductImage } from './ProductImage';
 
 interface ProductCardProps {
   product: Product;
   categoryName: string;
   currency: string;
+  storeName?: string;
+  publicUrl?: string;
+  isFavorite?: boolean;
+  onToggleFavorite?: (productId: string) => void;
+  suggestionBadge?: string;
+  similarityPercent?: number;
   onSelect: (product: Product) => void;
   onQuickEdit?: (product: Product) => void;
   isReorderMode?: boolean;
@@ -31,6 +45,12 @@ export function ProductCard({
   product,
   categoryName,
   currency,
+  storeName = 'عمران مول',
+  publicUrl,
+  isFavorite = false,
+  onToggleFavorite,
+  suggestionBadge,
+  similarityPercent,
   onSelect,
   onQuickEdit,
   isReorderMode = false,
@@ -115,6 +135,55 @@ export function ProductCard({
             {tagLabel}
           </span>
         )}
+        {(suggestionBadge || typeof similarityPercent === 'number') && (
+          <div className="absolute bottom-2.5 right-2.5 z-10 flex flex-wrap items-center gap-1">
+            {suggestionBadge && (
+              <span className="rounded-md bg-[#0369A1]/92 px-2 py-0.5 text-[10px] font-bold leading-tight text-white shadow-xs backdrop-blur-xs">
+                {suggestionBadge}
+              </span>
+            )}
+            {typeof similarityPercent === 'number' && (
+              <span className="rounded-md bg-[#1E0303]/85 px-1.5 py-0.5 text-[10px] font-bold leading-tight text-[#FDE047] tabular-nums shadow-xs">
+                تشابه ~{similarityPercent}%
+              </span>
+            )}
+          </div>
+        )}
+        {!isReorderMode && (onToggleFavorite || !onQuickEdit) && (
+          <div
+            className={`absolute left-2.5 z-10 flex items-center gap-1.5 ${
+              onQuickEdit ? 'bottom-2.5' : 'top-2.5'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            {onToggleFavorite && (
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(product.id)}
+                aria-label={isFavorite ? `إزالة ${product.name} من المفضلة` : `إضافة ${product.name} للمفضلة`}
+                title={isFavorite ? 'إزالة من المفضلة' : 'إضافة للمفضلة'}
+                className={`flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-xs transition-colors cursor-pointer ${
+                  isFavorite
+                    ? 'border-[#B80000] bg-[#B80000] text-white'
+                    : 'border-white/70 bg-white/90 text-[#523E3A] hover:border-[#B80000] hover:text-[#B80000]'
+                }`}
+              >
+                <Heart className={`h-3.5 w-3.5 ${isFavorite ? 'fill-current' : ''}`} />
+              </button>
+            )}
+            <a
+              href={buildProductWhatsAppUrl(product, currency, storeName, publicUrl)}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`مشاركة ${product.name} عبر واتساب`}
+              title="مشاركة عبر واتساب"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/70 bg-white/90 text-[#15803D] shadow-sm backdrop-blur-xs transition-colors hover:border-[#25D366] hover:bg-[#25D366] hover:text-white"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        )}
         {onQuickEdit && (
           <button
             type="button"
@@ -175,6 +244,7 @@ export function ProductCard({
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <p className="text-xs text-[#7D6660] truncate">
             {categoryName}
+            {product.brand ? ` · ${product.brand}` : ''}
           </p>
           {product.availableBranches && product.availableBranches.length > 0 ? (
             <span
@@ -204,40 +274,73 @@ export function ProductCard({
 
         {/* Price + Quantity Tag aligned at bottom */}
         <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[#F3ECE6] pt-3">
-          {hasValidPrice ? (
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <div className="flex items-baseline gap-1.5">
-                <span className="font-display text-xl sm:text-[22px] font-extrabold text-[#C60000] tabular-nums leading-none">
-                  {formatPrice(product.price)}
-                </span>
-                <span className="text-xs font-bold text-[#523E3A]">{currency}</span>
-                {product.oldPrice && product.oldPrice > product.price && (
-                  <span className="text-xs text-[#9E8B85] line-through tabular-nums">
-                    {formatPrice(product.oldPrice)}
+          {(() => {
+            const effectiveUnitCount = getEffectiveSellingUnitCount(product);
+            const hideMethod = Boolean(product.hideSellingMethodFromCustomer);
+            const unitBadgeText = isValidSellingMethod(product.sellingMethod)
+              ? isSubKiloOffer(product.sellingMethod, product.priceBaseGrams)
+                ? hideMethod
+                  ? ''
+                  : `لكل ${product.priceBaseGrams} غرام`
+                : formatSellingUnitWithCount(
+                    product.sellingMethod,
+                    product.customSellingUnit,
+                    effectiveUnitCount,
+                    hideMethod,
+                    product.sellingUnitCountLabel
+                  )
+              : !hideMethod
+                ? product.unit?.trim() || product.weight?.trim() || ''
+                : formatCountPhrase(effectiveUnitCount, product.sellingUnitCountLabel);
+
+            return hasValidPrice ? (
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="font-display text-xl sm:text-[22px] font-extrabold text-[#C60000] tabular-nums leading-none">
+                    {formatPrice(product.price)}
+                  </span>
+                  <span className="text-xs font-bold text-[#523E3A]">{currency}</span>
+                  {product.oldPrice && product.oldPrice > product.price && (
+                    <span className="text-xs text-[#9E8B85] line-through tabular-nums">
+                      {formatPrice(product.oldPrice)}
+                    </span>
+                  )}
+                </div>
+                {unitBadgeText && (
+                  <span
+                    className="inline-flex items-center rounded-md bg-[#1E0303] px-2 py-1 text-[11px] font-bold leading-none text-[#FDE047] shadow-2xs whitespace-nowrap shrink-0 tabular-nums"
+                    title={effectiveUnitCount ? 'طريقة البيع والعدد في العرض' : 'طريقة بيع المنتج'}
+                  >
+                    {unitBadgeText}
+                  </span>
+                )}
+                {isValidSellingMethod(product.sellingMethod) && product.weight?.trim() && (
+                  <span
+                    className="inline-flex items-center rounded-md border border-[#E6DDD5] bg-[#FAF6F2] px-2 py-1 text-[10px] font-bold leading-none text-[#523E3A] whitespace-nowrap shrink-0 tabular-nums"
+                    title="وزن أو حجم العبوة الثابت"
+                  >
+                    {product.weight.trim()}
                   </span>
                 )}
               </div>
-              {(product.unit?.trim() || product.weight?.trim()) && (
-                <span
-                  className="inline-flex items-center rounded-md bg-[#1E0303] px-2 py-1 text-[11px] font-bold leading-none text-[#FDE047] shadow-2xs whitespace-nowrap shrink-0 tabular-nums"
-                  title="الكمية / الوحدة"
-                >
-                  {product.unit?.trim() || product.weight?.trim()}
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-bold text-amber-700">
+                  السعر قيد التحديد
                 </span>
-              )}
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-bold text-amber-700">
-                السعر قيد التحديد
-              </span>
-              {(product.unit?.trim() || product.weight?.trim()) && (
-                <span className="inline-flex items-center rounded-md bg-[#F3ECE6] px-2 py-1 text-[11px] font-bold leading-none text-[#523E3A] whitespace-nowrap shrink-0 tabular-nums">
-                  {product.unit?.trim() || product.weight?.trim()}
-                </span>
-              )}
-            </div>
-          )}
+                {unitBadgeText && (
+                  <span className="inline-flex items-center rounded-md bg-[#F3ECE6] px-2 py-1 text-[11px] font-bold leading-none text-[#1E0303] whitespace-nowrap shrink-0 tabular-nums">
+                    {unitBadgeText}
+                  </span>
+                )}
+                {isValidSellingMethod(product.sellingMethod) && product.weight?.trim() && (
+                  <span className="inline-flex items-center rounded-md border border-[#E6DDD5] bg-white px-2 py-1 text-[10px] font-bold leading-none text-[#523E3A] whitespace-nowrap shrink-0 tabular-nums">
+                    {product.weight.trim()}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
 
           {product.offerEndDate ? (
             product.offerEndDate === '2026-12-20' ? (

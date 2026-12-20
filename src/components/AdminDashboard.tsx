@@ -35,6 +35,15 @@ import type {
   StoreSettings,
 } from '../types';
 import { CURRENCY_SUGGESTIONS } from '../data/seed';
+import { REVIEWED_PRODUCT_SELLING_METHODS } from '../data/sellingMethodsSeed';
+import {
+  formatCountPhrase,
+  getEffectiveSellingUnitCount,
+  getEffectiveUnitPrice,
+  getSellingMethodDisplayLabel,
+  isSubKiloOffer,
+  isValidSellingMethod,
+} from '../utils/sellingMethod';
 import {
   collectKnownBranches,
   exportCatalogBackup,
@@ -45,12 +54,14 @@ import {
   getProductStatus,
   normalizeBranchList,
   normalizeBranchName,
+  normalizeSavedCountLabels,
   parseCatalogBackup,
 } from '../utils/storage';
 import { ProductImage } from './ProductImage';
 import { ProductFormModal } from './ProductFormModal';
 import { QRCodePanel } from './QRCodePanel';
 import { DailyVisitsPanel } from './DailyVisitsPanel';
+import { SearchAnalyticsPanel } from './SearchAnalyticsPanel';
 import { OfferCountdown } from './OfferCountdown';
 import {
   formatOfferWindowArabic,
@@ -75,6 +86,9 @@ interface AdminDashboardProps {
   onMoveProduct: (productId: string, direction: 'prev' | 'next', visibleIds: string[]) => void;
   onReorderProduct: (sourceId: string, targetId: string) => void;
   onSaveSettings: (settings: StoreSettings) => void;
+  savedCountLabels?: string[];
+  onSaveCountLabel?: (label: string) => void;
+  onRemoveSavedCountLabel?: (label: string) => void;
   onImportBackup: (data: {
     categories: Category[];
     products: Product[];
@@ -82,6 +96,7 @@ interface AdminDashboardProps {
   }) => void;
   onResetDemoData: () => void;
   onSyncAllToCloud: () => Promise<void>;
+  onApplyReviewedSellingMethods?: () => Promise<void>;
   isSyncingCloud?: boolean;
   isCloudAdmin?: boolean;
   cloudAdminEmail?: string | null;
@@ -89,6 +104,8 @@ interface AdminDashboardProps {
   isConnectingCloud?: boolean;
   onConnectOwnerGoogle: () => Promise<void>;
   hasOutdatedCloudCatalog?: boolean;
+  isOfferCountdownEnded?: boolean;
+  requestedTab?: { tab: AdminTab; nonce: number } | null;
   onLogout: () => void;
   onNotify: (message: string, tone?: 'success' | 'error') => void;
 }
@@ -115,9 +132,13 @@ export function AdminDashboard({
   onMoveProduct,
   onReorderProduct,
   onSaveSettings,
+  savedCountLabels = [],
+  onSaveCountLabel,
+  onRemoveSavedCountLabel,
   onImportBackup,
   onResetDemoData,
   onSyncAllToCloud,
+  onApplyReviewedSellingMethods,
   isSyncingCloud = false,
   isCloudAdmin = false,
   cloudAdminEmail = null,
@@ -125,13 +146,23 @@ export function AdminDashboard({
   isConnectingCloud = false,
   onConnectOwnerGoogle,
   hasOutdatedCloudCatalog = false,
+  isOfferCountdownEnded = false,
+  requestedTab = null,
   onLogout,
   onNotify,
 }: AdminDashboardProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('products');
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterCategory, setFilterCategory] = useState('all');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'pending' | ProductStatus>('all');
+  const [filterStatus, setFilterStatus] = useState<
+    'all' | 'pending' | 'missing-selling-method' | ProductStatus
+  >('all');
   const [filterBranch, setFilterBranch] = useState<string>('all');
   const [newManagedBranch, setNewManagedBranch] = useState('');
 
@@ -185,14 +216,30 @@ export function AdminDashboard({
     let expired = 0;
     let hidden = 0;
     let pending = 0;
+    let missingSellingMethod = 0;
+    let fixableSellingMethod = 0;
     products.forEach((p) => {
       const s = getProductStatus(p);
       if (s === 'active') active += 1;
       else if (s === 'expired') expired += 1;
       else if (s === 'hidden') hidden += 1;
       if (p.needsDetails || p.price <= 0 || !p.imageUrl.trim()) pending += 1;
+      if (!isValidSellingMethod(p.sellingMethod)) {
+        missingSellingMethod += 1;
+        if (REVIEWED_PRODUCT_SELLING_METHODS[p.id]) {
+          fixableSellingMethod += 1;
+        }
+      }
     });
-    return { total: products.length, active, expired, hidden, pending };
+    return {
+      total: products.length,
+      active,
+      expired,
+      hidden,
+      pending,
+      missingSellingMethod,
+      fixableSellingMethod,
+    };
   }, [products]);
 
   const knownBranches = useMemo(
@@ -206,7 +253,20 @@ export function AdminDashboard({
       const status = getProductStatus(p);
       const isPending = Boolean(p.needsDetails || p.price <= 0 || !p.imageUrl.trim());
       if (filterStatus === 'pending' && !isPending) return false;
-      if (filterStatus !== 'all' && filterStatus !== 'pending' && status !== filterStatus) return false;
+      if (
+        filterStatus === 'missing-selling-method' &&
+        isValidSellingMethod(p.sellingMethod)
+      ) {
+        return false;
+      }
+      if (
+        filterStatus !== 'all' &&
+        filterStatus !== 'pending' &&
+        filterStatus !== 'missing-selling-method' &&
+        status !== filterStatus
+      ) {
+        return false;
+      }
       if (filterCategory !== 'all' && p.categoryId !== filterCategory) return false;
       const prodBranches = p.availableBranches ?? [];
       if (filterBranch === 'exclusive' && prodBranches.length === 0) return false;
@@ -293,11 +353,20 @@ export function AdminDashboard({
       currency: settingsDraft.currency.trim() || 'ر.س',
       publicUrl: settingsDraft.publicUrl.trim() || window.location.origin,
       branches: normalizeBranchList(settingsDraft.branches ?? settings.branches, 20),
+      savedCountLabels: normalizeSavedCountLabels(
+        settings.savedCountLabels ?? settingsDraft.savedCountLabels,
+        30
+      ),
       offerStartAt: normalizeOfferDateTime(settings.offerStartAt),
       offerEndAt: normalizeOfferDateTime(settings.offerEndAt),
       showOfferCountdown: settings.showOfferCountdown !== false,
     });
-    onNotify('تم حفظ إعدادات المتجر.');
+    onNotify(
+      isCloudAdmin
+        ? 'تم حفظ إعدادات المتجر على السحابة لجميع الزبائن.'
+        : 'تم الحفظ محلياً فقط — اضغط «ربط حساب Google للمالك» بالأعلى لتصل الإعدادات لكل الزبائن.',
+      isCloudAdmin ? 'success' : 'error'
+    );
   };
 
   const handleSaveOfferTimer = (e: FormEvent) => {
@@ -326,7 +395,12 @@ export function AdminDashboard({
       offerEndAt: normEnd,
       showOfferCountdown: showCountdownDraft,
     }));
-    onNotify('تم حفظ بداية ونهاية العرض وتحديث المؤقت التنازلي للزبائن.');
+    onNotify(
+      isCloudAdmin
+        ? 'تم حفظ بداية ونهاية العرض وتحديث المؤقت التنازلي لجميع الزبائن.'
+        : 'تم الحفظ محلياً فقط — اضغط «ربط حساب Google للمالك» بالأعلى ليظهر المؤقت لكل الزبائن.',
+      isCloudAdmin ? 'success' : 'error'
+    );
   };
 
   const handleAddManagedBranch = (e: FormEvent) => {
@@ -363,6 +437,7 @@ export function AdminDashboard({
     { id: 'products', label: 'المنتجات', Icon: Package },
     { id: 'categories', label: 'الأقسام', Icon: FolderPlus },
     { id: 'visits', label: 'الزيارات', Icon: BarChart3 },
+    { id: 'search', label: 'تحليلات البحث', Icon: Search },
     { id: 'qr', label: 'رمز QR', Icon: QrCode },
     { id: 'settings', label: 'الإعدادات والنسخ', Icon: Settings },
   ];
@@ -486,7 +561,7 @@ export function AdminDashboard({
       {/* Site Lock / Open Control Bar */}
       <div
         className={`mb-6 flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between print-hide ${
-          settings.isStoreClosed
+          settings.isStoreClosed || isOfferCountdownEnded
             ? 'border-[#B80000]/40 bg-[#FDF0F0]'
             : 'border-[#4D8B1E]/30 bg-[#F3F8EE]'
         }`}
@@ -494,72 +569,94 @@ export function AdminDashboard({
         <div className="flex items-start gap-3 min-w-0">
           <div
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-              settings.isStoreClosed
+              settings.isStoreClosed || isOfferCountdownEnded
                 ? 'bg-[#B80000] text-white'
                 : 'bg-[#4D8B1E] text-white'
             }`}
           >
-            {settings.isStoreClosed ? <Lock className="h-5 w-5" /> : <Unlock className="h-5 w-5" />}
+            {settings.isStoreClosed || isOfferCountdownEnded ? (
+              <Lock className="h-5 w-5" />
+            ) : (
+              <Unlock className="h-5 w-5" />
+            )}
           </div>
           <div className="min-w-0">
             <p className="text-sm font-extrabold text-[#1E0303]">
               {settings.isStoreClosed
-                ? 'الموقع مقفل حالياً أمام الزبائن'
-                : 'الموقع مفتوح ويعرض جميع العروض للزبائن'}
+                ? 'الموقع مقفل حالياً يدوياً أمام الزبائن'
+                : isOfferCountdownEnded
+                  ? 'تم إغلاق الموقع تلقائياً أمام الزبائن لانتهاء عداد العرض'
+                  : 'الموقع مفتوح ويعرض جميع العروض للزبائن'}
             </p>
             <p className="mt-0.5 text-xs text-[#523E3A] leading-5">
               {settings.isStoreClosed
-                ? `جميع العروض مخفية، وتظهر للزوار رسالة: «${settings.closedMessage || 'الرجاء الانتظار لحين وضع العروض'}».`
-                : 'يمكنك قفل الموقع مؤقتاً لإخفاء جميع العروض وإظهار رسالة الانتظار أثناء تجهيز العروض الجديدة.'}
+                ? 'يظهر للزبائن حالياً فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه»، وباقي الأقسام والمجلة مخفية عنهم.'
+                : isOfferCountdownEnded
+                  ? 'يتبقى للزبائن حالياً فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه» وتختفي باقي الأقسام والمجلة. لفتح كامل الموقع من جديد حدّث وقت نهاية العرض من الإعدادات.'
+                  : 'عند قفل الموقع أو عند انتهاء عداد العرض سيتبقى للزبائن فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه»، وتختفي باقي الأقسام والمجلة.'}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            const nextClosed = !settings.isStoreClosed;
-            onSaveSettings({
-              ...settings,
-              isStoreClosed: nextClosed,
-              closedMessage: settings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض',
-            });
-            setSettingsDraft((prev) => ({
-              ...prev,
-              isStoreClosed: nextClosed,
-              closedMessage: prev.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض',
-            }));
-            if (isCloudAdmin) {
-              onNotify(
-                nextClosed
-                  ? 'تم قفل الموقع وإخفاء العروض أمام جميع الزبائن.'
-                  : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
-              );
-            } else {
-              onNotify(
-                'تم التغيير محلياً فقط. اضغط «ربط حساب Google للمالك» أعلى الصفحة ليُطبَّق على كل الزبائن.',
-                'error'
-              );
-            }
-          }}
-          className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap cursor-pointer ${
-            settings.isStoreClosed
-              ? 'bg-[#4D8B1E] hover:bg-[#3A6B15]'
-              : 'bg-[#B80000] hover:bg-[#7A0404]'
-          }`}
-        >
-          {settings.isStoreClosed ? (
-            <>
-              <Unlock className="h-4 w-4" />
-              <span>تشغيل الموقع وإظهار العروض</span>
-            </>
-          ) : (
-            <>
-              <Lock className="h-4 w-4" />
-              <span>قفل الموقع وإخفاء العروض</span>
-            </>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isOfferCountdownEnded && !settings.isStoreClosed && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#B80000]/40 bg-white px-4 py-2.5 text-xs sm:text-sm font-bold text-[#B80000] hover:bg-[#FAF6F2] whitespace-nowrap cursor-pointer"
+            >
+              <Clock className="h-4 w-4" />
+              <span>تعديل وقت العرض لفتحه</span>
+            </button>
           )}
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              const nextClosed = !settings.isStoreClosed;
+              onSaveSettings({
+                ...settings,
+                isStoreClosed: nextClosed,
+                closedMessage: settings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض',
+              });
+              setSettingsDraft((prev) => ({
+                ...prev,
+                isStoreClosed: nextClosed,
+                closedMessage: prev.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض',
+              }));
+              if (isCloudAdmin) {
+                onNotify(
+                  nextClosed
+                    ? 'تم قفل الموقع — يتبقى للزبائن فقط العروض الخاصة وقسم الخضار والفواكه.'
+                    : isOfferCountdownEnded
+                      ? 'تم إلغاء القفل اليدوي، لكن عداد العرض منتهٍ حالياً — حدّث وقت العرض لفتح كامل الموقع.'
+                      : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
+                );
+              } else {
+                onNotify(
+                  'تم التغيير محلياً فقط. اضغط «ربط حساب Google للمالك» أعلى الصفحة ليُطبَّق على كل الزبائن.',
+                  'error'
+                );
+              }
+            }}
+            className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap cursor-pointer ${
+              settings.isStoreClosed
+                ? 'bg-[#4D8B1E] hover:bg-[#3A6B15]'
+                : 'bg-[#B80000] hover:bg-[#7A0404]'
+            }`}
+          >
+            {settings.isStoreClosed ? (
+              <>
+                <Unlock className="h-4 w-4" />
+                <span>فتح القفل اليدوي</span>
+              </>
+            ) : (
+              <>
+                <Lock className="h-4 w-4" />
+                <span>قفل الموقع وإبقاء الخاصة والخضار</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Tabs Bar */}
@@ -623,6 +720,53 @@ export function AdminDashboard({
             </div>
           </div>
 
+          {counts.missingSellingMethod > 0 && (
+            <div className="flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <div className="text-xs sm:text-sm text-amber-950">
+                  <p className="font-bold">
+                    يوجد {counts.missingSellingMethod} منتج بدون «طريقة بيع» محددة.
+                  </p>
+                  <p className="mt-0.5 text-amber-900/80">
+                    حدد طريقة البيع لكل منتج (بالكيس، بالعبوة، بالحبة، بالكيلوغرام...) لضمان دقة الكميات في عربة التسوق.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilterStatus(
+                      filterStatus === 'missing-selling-method'
+                        ? 'all'
+                        : 'missing-selling-method'
+                    )
+                  }
+                  className="rounded-lg border border-amber-400 bg-white px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  {filterStatus === 'missing-selling-method'
+                    ? 'عرض كل المنتجات'
+                    : `عرض المنتجات (${counts.missingSellingMethod})`}
+                </button>
+                {counts.fixableSellingMethod > 0 && onApplyReviewedSellingMethods && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={() => {
+                      void onApplyReviewedSellingMethods();
+                    }}
+                    className="rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-60 cursor-pointer"
+                  >
+                    {isSyncingCloud
+                      ? 'جارٍ الحفظ...'
+                      : `حفظ طرق البيع المعتمدة (${counts.fixableSellingMethod})`}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Search & Filters */}
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div className="relative flex-1 max-w-md">
@@ -653,12 +797,25 @@ export function AdminDashboard({
 
               <select
                 value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value as 'all' | 'pending' | ProductStatus)}
+                onChange={(e) =>
+                  setFilterStatus(
+                    e.target.value as
+                      | 'all'
+                      | 'pending'
+                      | 'missing-selling-method'
+                      | ProductStatus
+                  )
+                }
                 aria-label="تصفية حسب الحالة"
                 className="rounded-lg border border-[#E6DDD5] bg-white px-3 py-2.5 text-sm text-[#1E0303] focus:border-[#B80000] focus:outline-none"
               >
                 <option value="all">كل الحالات</option>
                 <option value="pending">بانتظار استكمال التفاصيل ({counts.pending})</option>
+                {counts.missingSellingMethod > 0 && (
+                  <option value="missing-selling-method">
+                    بدون طريقة بيع محددة ({counts.missingSellingMethod})
+                  </option>
+                )}
                 <option value="active">نشط للزبائن</option>
                 <option value="expired">منتهي العرض</option>
                 <option value="upcoming">عرض قادم</option>
@@ -793,9 +950,54 @@ export function AdminDashboard({
                           <h3 className="truncate text-sm sm:text-[15px] font-bold text-[#1E0303]">
                             {product.name}
                           </h3>
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#7D6660]">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#7D6660]">
                             <span>{catName}</span>
-                            {product.unit && (
+                            {isValidSellingMethod(product.sellingMethod) ? (
+                              <>
+                                <span className="inline-flex items-center rounded-md border border-[#D8E2EE] bg-[#F2F7FC] px-1.5 py-0.5 text-[11px] font-bold text-[#1D4E89]">
+                                  يباع {getSellingMethodDisplayLabel(product.sellingMethod, product.customSellingUnit)}
+                                </span>
+                                {(() => {
+                                  const unitCount = getEffectiveSellingUnitCount(product);
+                                  const countPhrase = formatCountPhrase(
+                                    unitCount,
+                                    product.sellingUnitCountLabel
+                                  );
+                                  return countPhrase ? (
+                                    <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
+                                      {countPhrase}
+                                    </span>
+                                  ) : null;
+                                })()}
+                                {product.hideSellingMethodFromCustomer && (
+                                  <span className="inline-flex items-center rounded-md border border-[#E6DDD5] bg-[#FAF6F2] px-1.5 py-0.5 text-[11px] font-bold text-[#523E3A]">
+                                    مخفية عن الزبون
+                                  </span>
+                                )}
+                                {isSubKiloOffer(product.sellingMethod, product.priceBaseGrams) && (
+                                  <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-bold text-sky-900 tabular-nums">
+                                    عرض {product.priceBaseGrams} غم · الكيلو {formatPrice(
+                                      getEffectiveUnitPrice(
+                                        product.price,
+                                        product.sellingMethod,
+                                        product.priceBaseGrams
+                                      )
+                                    )} {settings.currency}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-800">
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                <span>طريقة البيع غير محددة</span>
+                              </span>
+                            )}
+                            {product.weight && (
+                              <span className="inline-flex items-center rounded-md border border-[#E6DDD5] bg-[#FAF6F2] px-1.5 py-0.5 text-[11px] font-semibold text-[#523E3A]">
+                                العبوة: {product.weight}
+                              </span>
+                            )}
+                            {product.unit && product.unit !== product.weight && (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span>{product.unit}</span>
@@ -1084,6 +1286,16 @@ export function AdminDashboard({
         />
       )}
 
+      {/* ==================== TAB 3B: SEARCH ANALYTICS ==================== */}
+      {activeTab === 'search' && (
+        <SearchAnalyticsPanel
+          isCloudAdmin={isCloudAdmin}
+          isConnectingCloud={isConnectingCloud}
+          onConnectOwnerGoogle={onConnectOwnerGoogle}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* ==================== TAB 4: QR CODE ==================== */}
       {activeTab === 'qr' && (
         <section className="rounded-2xl border border-[#E6DDD5] bg-white p-5 sm:p-8">
@@ -1119,7 +1331,7 @@ export function AdminDashboard({
                       </h2>
                     </div>
                     <p className="mt-1 text-xs leading-5 text-[#523E3A]">
-                      حدّد تاريخ ووقت بداية ونهاية العرض بتوقيت الأردن (UTC+3). يظهر العد التنازلي مباشرة للزبائن بالأيام والساعات والدقائق والثواني ويمكنك تعديله في أي وقت.
+                      حدّد تاريخ ووقت بداية ونهاية العرض بتوقيت الأردن (UTC+3). عند انتهاء هذا العداد يُغلق الموقع تلقائياً عن الزبائن ويتبقى لهم فقط قسم العروض الخاصة وقسم الخضار والفواكه حتى تقوم بتحديث وقت عرض جديد.
                     </p>
                   </div>
                 </div>
@@ -1526,7 +1738,14 @@ export function AdminDashboard({
         isOpen={isFormOpen}
         editingProduct={editingProduct}
         categories={categories}
+        allProducts={products}
         knownBranches={knownBranches}
+        savedCountLabels={normalizeSavedCountLabels(
+          settings.savedCountLabels ?? savedCountLabels,
+          30
+        )}
+        onSaveCountLabel={onSaveCountLabel}
+        onRemoveSavedCountLabel={onRemoveSavedCountLabel}
         currency={settings.currency}
         onClose={() => {
           setIsFormOpen(false);

@@ -5,6 +5,7 @@ interface NavbarProps {
   activeView: ActiveView;
   storeTab: 'magazine' | 'products';
   hideStoreLinks?: boolean;
+  isClosedLimitedMode?: boolean;
   onSelectStoreTab: (tab: 'magazine' | 'products') => void;
   onNavigateStore: () => void;
   onOpenAdmin: () => void;
@@ -17,6 +18,7 @@ export function Navbar({
   activeView,
   storeTab,
   hideStoreLinks = false,
+  isClosedLimitedMode = false,
   onSelectStoreTab,
   onNavigateStore,
   onOpenAdmin,
@@ -38,27 +40,33 @@ export function Navbar({
         {/* Zone 2: Clean single-line text nav links (hidden from customers when site is locked) */}
         {!hideStoreLinks && (
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#523E3A]" aria-label="التنقل الرئيسي">
+            {!isClosedLimitedMode && (
+              <button
+                type="button"
+                onClick={() => onSelectStoreTab('magazine')}
+                className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer py-1 ${
+                  activeView === 'storefront' && storeTab === 'magazine'
+                    ? 'font-bold text-[#B80000]'
+                    : 'hover:text-[#C60000]'
+                }`}
+              >
+                مجلة عروض عمران مول
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onSelectStoreTab('magazine')}
+              onClick={() =>
+                isClosedLimitedMode
+                  ? onScrollToSection('catalog')
+                  : onSelectStoreTab('products')
+              }
               className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer py-1 ${
-                activeView === 'storefront' && storeTab === 'magazine'
+                activeView === 'storefront' && (isClosedLimitedMode || storeTab === 'products')
                   ? 'font-bold text-[#B80000]'
                   : 'hover:text-[#C60000]'
               }`}
             >
-              مجلة عروض عمران مول
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectStoreTab('products')}
-              className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer py-1 ${
-                activeView === 'storefront' && storeTab === 'products'
-                  ? 'font-bold text-[#B80000]'
-                  : 'hover:text-[#C60000]'
-              }`}
-            >
-              المنتجات والأقسام
+              {isClosedLimitedMode ? 'العروض الخاصة والخضار والفواكه' : 'المنتجات والأقسام'}
             </button>
             <button
               type="button"

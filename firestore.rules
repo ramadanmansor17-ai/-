@@ -43,6 +43,10 @@ service cloud.firestore {
         get(/databases/$(database)/documents/settings/store).data.isStoreClosed != true;
     }
 
+    function isAllowedCategoryWhenClosed(catId) {
+      return catId in ['cat-special', 'cat-produce'];
+    }
+
     function isOptionalString(data, key, maxLen) {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
@@ -83,6 +87,7 @@ service cloud.firestore {
         data.isStoreClosed is bool &&
         data.closedMessage is string && data.closedMessage.size() >= 1 && data.closedMessage.size() <= 300 &&
         isOptionalStringList(data, 'branches', 20) &&
+        isOptionalStringList(data, 'savedCountLabels', 30) &&
         isOptionalDateTimeString(data, 'offerStartAt') &&
         isOptionalDateTimeString(data, 'offerEndAt') &&
         isOptionalBool(data, 'showOfferCountdown') &&
@@ -116,6 +121,42 @@ service cloud.firestore {
       ];
     }
 
+    function isValidSellingMethod(data) {
+      return !('sellingMethod' in data) || data.sellingMethod in [
+        'piece',
+        'bag',
+        'pack',
+        'carton',
+        'cup',
+        'sack',
+        'tin',
+        'can',
+        'shrink',
+        'bottle',
+        'kg',
+        'gram',
+        'liter',
+        'meter',
+        'other'
+      ];
+    }
+
+    function isOptionalSubKiloGrams(data) {
+      return !('priceBaseGrams' in data) || (
+        data.priceBaseGrams is int &&
+        data.priceBaseGrams >= 1 &&
+        data.priceBaseGrams <= 999
+      );
+    }
+
+    function isOptionalSellingUnitCount(data) {
+      return !('sellingUnitCount' in data) || (
+        data.sellingUnitCount is int &&
+        data.sellingUnitCount >= 2 &&
+        data.sellingUnitCount <= 999
+      );
+    }
+
     function isValidProduct(data, docId) {
       return data.id is string && data.id == docId && isValidId(data.id) &&
         data.imageUrl is string && data.imageUrl.size() <= 300000 &&
@@ -124,6 +165,12 @@ service cloud.firestore {
         data.price is number && data.price >= 0 && data.price <= 1000000 &&
         isOptionalNonNegativeNumber(data, 'oldPrice') &&
         data.categoryId is string && isValidId(data.categoryId) &&
+        isValidSellingMethod(data) &&
+        isOptionalString(data, 'customSellingUnit', 60) &&
+        isOptionalBool(data, 'hideSellingMethodFromCustomer') &&
+        isOptionalSubKiloGrams(data) &&
+        isOptionalSellingUnitCount(data) &&
+        isOptionalString(data, 'sellingUnitCountLabel', 60) &&
         isOptionalString(data, 'unit', 80) &&
         isOptionalString(data, 'description', 1000) &&
         isOptionalString(data, 'origin', 120) &&
@@ -131,6 +178,10 @@ service cloud.firestore {
         isOptionalString(data, 'offerStartDate', 20) &&
         isOptionalString(data, 'offerEndDate', 20) &&
         isOptionalStringList(data, 'availableBranches', 10) &&
+        isOptionalString(data, 'brand', 100) &&
+        isOptionalStringList(data, 'aliases', 20) &&
+        isOptionalStringList(data, 'relatedProductIds', 12) &&
+        isOptionalBool(data, 'hideFromSearch') &&
         data.isActive is bool &&
         data.isSpecialOffer is bool &&
         data.isNew is bool &&
@@ -175,7 +226,7 @@ service cloud.firestore {
         incoming().keys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
           'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
-          'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
+          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
         ]) &&
         isValidStoreSettings(incoming()) &&
         isAdmin();
@@ -187,7 +238,7 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
           'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
-          'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
+          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
         ]) &&
         isAdmin();
 
@@ -196,8 +247,8 @@ service cloud.firestore {
 
     // ==================== /categories/{categoryId} ====================
     match /categories/{categoryId} {
-      allow get: if isValidId(categoryId) && (isAdmin() || isStoreOpen());
-      allow list: if isAdmin() || isStoreOpen();
+      allow get: if isValidId(categoryId) && (isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(categoryId));
+      allow list: if isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.id);
 
       allow create: if isVerifiedUser() &&
         isValidId(categoryId) &&
@@ -219,8 +270,8 @@ service cloud.firestore {
 
     // ==================== /products/{productId} ====================
     match /products/{productId} {
-      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
-      allow list: if isAdmin() || isStoreOpen();
+      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.categoryId));
+      allow list: if isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.categoryId);
 
       allow create: if isVerifiedUser() &&
         isValidId(productId) &&
@@ -230,8 +281,11 @@ service cloud.firestore {
         ]) &&
         incoming().keys().hasOnly([
           'id', 'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
-          'categoryId', 'unit', 'description', 'origin', 'weight',
-          'offerStartDate', 'offerEndDate', 'availableBranches', 'isActive', 'isSpecialOffer',
+          'categoryId', 'sellingMethod', 'customSellingUnit', 'hideSellingMethodFromCustomer',
+          'priceBaseGrams', 'sellingUnitCount', 'sellingUnitCountLabel', 'unit', 'description', 'origin', 'weight',
+          'offerStartDate', 'offerEndDate', 'availableBranches',
+          'brand', 'aliases', 'relatedProductIds', 'hideFromSearch',
+          'isActive', 'isSpecialOffer',
           'isNew', 'needsDetails', 'sortOrder', 'createdAt', 'updatedAt'
         ]) &&
         isValidProduct(incoming(), productId) &&
@@ -245,8 +299,11 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
-          'categoryId', 'unit', 'description', 'origin', 'weight',
-          'offerStartDate', 'offerEndDate', 'availableBranches', 'isActive', 'isSpecialOffer',
+          'categoryId', 'sellingMethod', 'customSellingUnit', 'hideSellingMethodFromCustomer',
+          'priceBaseGrams', 'sellingUnitCount', 'sellingUnitCountLabel', 'unit', 'description', 'origin', 'weight',
+          'offerStartDate', 'offerEndDate', 'availableBranches',
+          'brand', 'aliases', 'relatedProductIds', 'hideFromSearch',
+          'isActive', 'isSpecialOffer',
           'isNew', 'needsDetails', 'sortOrder', 'updatedAt'
         ]) &&
         isAdmin() &&
@@ -323,6 +380,109 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if false;
+    }
+
+    // ==================== /searchStats/{dateKey} ====================
+    function isValidChannelCounter(val) {
+      return val is int && val >= 0 && val <= 100000000;
+    }
+
+    function isValidSearchStatsIncrement(oldVal, newVal) {
+      return newVal is int && oldVal is int && (newVal == oldVal || newVal == oldVal + 1);
+    }
+
+    function isValidSearchChannel(ch) {
+      return ch in ['text', 'voice', 'image', 'assistant'];
+    }
+
+    match /searchStats/{dateKey} {
+      allow get: if isValidDateKey(dateKey) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidDateKey(dateKey) &&
+        incoming().keys().hasAll(['date', 'textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
+        incoming().keys().hasOnly(['date', 'textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
+        incoming().date == dateKey &&
+        isValidChannelCounter(incoming().textCount) && incoming().textCount <= 1 &&
+        isValidChannelCounter(incoming().voiceCount) && incoming().voiceCount <= 1 &&
+        isValidChannelCounter(incoming().imageCount) && incoming().imageCount <= 1 &&
+        isValidChannelCounter(incoming().assistantCount) && incoming().assistantCount <= 1 &&
+        (incoming().textCount + incoming().voiceCount + incoming().imageCount + incoming().assistantCount) == 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidDateKey(dateKey) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
+        incoming().date == existing().date &&
+        isValidSearchStatsIncrement(existing().textCount, incoming().textCount) &&
+        isValidSearchStatsIncrement(existing().voiceCount, incoming().voiceCount) &&
+        isValidSearchStatsIncrement(existing().imageCount, incoming().imageCount) &&
+        isValidSearchStatsIncrement(existing().assistantCount, incoming().assistantCount) &&
+        (
+          (incoming().textCount - existing().textCount) +
+          (incoming().voiceCount - existing().voiceCount) +
+          (incoming().imageCount - existing().imageCount) +
+          (incoming().assistantCount - existing().assistantCount)
+        ) == 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin();
+    }
+
+    // ==================== /searchQueries/{queryId} ====================
+    match /searchQueries/{queryId} {
+      allow get: if isValidId(queryId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(queryId) &&
+        incoming().keys().hasAll(['id', 'query', 'count', 'zeroResultCount', 'lastChannel', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'query', 'count', 'zeroResultCount', 'lastChannel', 'updatedAt']) &&
+        incoming().id == queryId &&
+        incoming().query is string && incoming().query.size() >= 1 && incoming().query.size() <= 80 &&
+        incoming().count is int && incoming().count == 1 &&
+        incoming().zeroResultCount is int && (incoming().zeroResultCount == 0 || incoming().zeroResultCount == 1) &&
+        isValidSearchChannel(incoming().lastChannel) &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(queryId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['count', 'zeroResultCount', 'lastChannel', 'updatedAt']) &&
+        incoming().id == existing().id &&
+        incoming().query == existing().query &&
+        incoming().count is int && existing().count is int && incoming().count == existing().count + 1 &&
+        incoming().zeroResultCount is int && existing().zeroResultCount is int &&
+        (incoming().zeroResultCount == existing().zeroResultCount || incoming().zeroResultCount == existing().zeroResultCount + 1) &&
+        isValidSearchChannel(incoming().lastChannel) &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin();
+    }
+
+    // ==================== /productSearches/{productId} ====================
+    match /productSearches/{productId} {
+      allow get: if isValidId(productId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(productId) &&
+        incoming().keys().hasAll(['productId', 'name', 'count', 'updatedAt']) &&
+        incoming().keys().hasOnly(['productId', 'name', 'count', 'updatedAt']) &&
+        incoming().productId == productId &&
+        incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 200 &&
+        incoming().count is int && incoming().count == 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(productId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'count', 'updatedAt']) &&
+        incoming().productId == existing().productId &&
+        incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 200 &&
+        incoming().count is int && existing().count is int && incoming().count == existing().count + 1 &&
+        incoming().updatedAt is timestamp &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin();
     }
   }
 }

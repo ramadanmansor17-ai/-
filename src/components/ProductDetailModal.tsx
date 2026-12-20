@@ -1,17 +1,43 @@
-import { useEffect } from 'react';
-import { X, Calendar, Globe, Scale, Tag, Layers, MapPin } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, Calendar, Globe, Scale, Tag, Layers, MapPin, Heart, Share2, Plus, Minus, Award } from 'lucide-react';
 import type { Product } from '../types';
 import {
   formatArabicDate,
   formatPrice,
   getDiscountPercent,
 } from '../utils/storage';
+import {
+  buildProductWhatsAppUrl,
+  type RankedProductMatch,
+} from '../utils/smartSearch';
+import {
+  formatCartQuantityDisplay,
+  formatCountPhrase,
+  formatQuantityWithSellingUnit,
+  formatRawQuantityNumber,
+  formatSellingUnitWithCount,
+  getDefaultQuantityForMethod,
+  getEffectiveSellingMethodMeta,
+  getEffectiveSellingUnitCount,
+  getEffectiveUnitPrice,
+  getSellingMethodDisplayLabel,
+  getSellingUnitLabel,
+  isSubKiloOffer,
+  validateQuantityForMethod,
+} from '../utils/sellingMethod';
 import { ProductImage } from './ProductImage';
 
 interface ProductDetailModalProps {
   product: Product | null;
   categoryName: string;
   currency: string;
+  storeName?: string;
+  publicUrl?: string;
+  isFavorite?: boolean;
+  onToggleFavorite?: (productId: string) => void;
+  onAddToShoppingList?: (product: Product, quantity?: number) => void;
+  relatedMatches?: RankedProductMatch[];
+  onSelectProduct?: (product: Product) => void;
   offerWindowText?: string;
   onClose: () => void;
 }
@@ -20,9 +46,29 @@ export function ProductDetailModal({
   product,
   categoryName,
   currency,
+  storeName = 'عمران مول',
+  publicUrl,
+  isFavorite = false,
+  onToggleFavorite,
+  onAddToShoppingList,
+  relatedMatches = [],
+  onSelectProduct,
   offerWindowText,
   onClose,
 }: ProductDetailModalProps) {
+  const defaultQtyForProduct = (p: Product | null) =>
+    p
+      ? formatRawQuantityNumber(getDefaultQuantityForMethod(p.sellingMethod, p.priceBaseGrams))
+      : '1';
+
+  const [qtyText, setQtyText] = useState(() => defaultQtyForProduct(product));
+  const [qtyError, setQtyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setQtyText(defaultQtyForProduct(product));
+    setQtyError(null);
+  }, [product?.id, product?.sellingMethod, product?.priceBaseGrams]);
+
   useEffect(() => {
     if (!product) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -39,6 +85,69 @@ export function ProductDetailModal({
 
   if (!product) return null;
 
+  const hideMethod = Boolean(product.hideSellingMethodFromCustomer);
+  const subKiloOffer = isSubKiloOffer(product.sellingMethod, product.priceBaseGrams);
+  const effectiveUnitCount = getEffectiveSellingUnitCount(product);
+  const countPhrase = formatCountPhrase(effectiveUnitCount, product.sellingUnitCountLabel);
+  const methodMeta = getEffectiveSellingMethodMeta(product.sellingMethod, product.priceBaseGrams);
+  const sellingUnitLabel = getSellingUnitLabel(product.sellingMethod, product.customSellingUnit);
+  const unitWithCountLabel = formatSellingUnitWithCount(
+    product.sellingMethod,
+    product.customSellingUnit,
+    effectiveUnitCount,
+    hideMethod,
+    product.sellingUnitCountLabel
+  );
+  const sellingByLabel = getSellingMethodDisplayLabel(
+    product.sellingMethod,
+    product.customSellingUnit
+  );
+  const effectiveUnitPrice = getEffectiveUnitPrice(
+    product.price,
+    product.sellingMethod,
+    product.priceBaseGrams
+  );
+  const validation = validateQuantityForMethod(
+    qtyText,
+    product.sellingMethod,
+    product.customSellingUnit,
+    { priceBaseGrams: product.priceBaseGrams, hideSellingMethod: hideMethod }
+  );
+  const defaultQtyNumber = getDefaultQuantityForMethod(
+    product.sellingMethod,
+    product.priceBaseGrams
+  );
+  const selectedQty = validation.valid ? validation.value : defaultQtyNumber;
+  const lineSubtotal =
+    validation.valid && effectiveUnitPrice > 0
+      ? Math.round(effectiveUnitPrice * validation.value * 1000) / 1000
+      : 0;
+
+  const adjustQty = (delta: number) => {
+    const base = validation.valid ? validation.value : selectedQty;
+    const rawNext = methodMeta.allowsDecimals
+      ? Math.round((base + delta) * 1000) / 1000
+      : Math.trunc(base + delta);
+    const clamped = Math.min(methodMeta.max, Math.max(methodMeta.min, rawNext));
+    setQtyText(formatRawQuantityNumber(clamped));
+    setQtyError(null);
+  };
+
+  const handleQtyChange = (nextVal: string) => {
+    setQtyText(nextVal);
+    if (!nextVal.trim()) {
+      setQtyError(null);
+      return;
+    }
+    const check = validateQuantityForMethod(
+      nextVal,
+      product.sellingMethod,
+      product.customSellingUnit,
+      { priceBaseGrams: product.priceBaseGrams, hideSellingMethod: hideMethod }
+    );
+    setQtyError(check.valid ? null : check.error || null);
+  };
+
   const exclusiveBranches =
     product.availableBranches && product.availableBranches.length > 0
       ? product.availableBranches
@@ -49,11 +158,31 @@ export function ProductDetailModal({
     (!product.offerStartDate || product.offerStartDate === '2026-12-19');
   const metadataRows = [
     { label: 'القسم', value: categoryName, Icon: Layers },
+    !hideMethod ? { label: 'طريقة البيع', value: sellingByLabel, Icon: Tag } : null,
+    countPhrase
+      ? {
+          label: 'العدد في العرض',
+          value: countPhrase,
+          Icon: Tag,
+        }
+      : null,
+    subKiloOffer
+      ? {
+          label: 'سعر العرض حسب الوزن',
+          value: `${formatPrice(product.price)} ${currency} / ${product.priceBaseGrams} غرام${
+            !hideMethod ? ` (الكيلو: ${formatPrice(effectiveUnitPrice)} ${currency})` : ''
+          }`,
+          Icon: Scale,
+        }
+      : null,
+    product.weight ? { label: 'وزن / حجم العبوة', value: product.weight, Icon: Scale } : null,
+    product.brand ? { label: 'العلامة التجارية', value: product.brand, Icon: Award } : null,
     exclusiveBranches.length === 0
       ? { label: 'توفر العرض', value: 'في جميع الفروع', Icon: MapPin }
       : null,
-    product.unit ? { label: 'الوحدة', value: product.unit, Icon: Tag } : null,
-    product.weight ? { label: 'الوزن / الحجم', value: product.weight, Icon: Scale } : null,
+    product.unit && product.unit.trim() !== (product.weight || '').trim()
+      ? { label: 'وصف العبوة / العرض', value: product.unit, Icon: Tag }
+      : null,
     product.origin ? { label: 'بلد المنشأ', value: product.origin, Icon: Globe } : null,
     isCurrentWeekendSale
       ? {
@@ -138,13 +267,22 @@ export function ProductDetailModal({
           <div className="mb-5 flex flex-wrap items-baseline gap-3 border-y border-[#F3ECE6] py-4">
             {product.price > 0 ? (
               <>
-                <div className="flex items-baseline gap-1.5">
+                <div className="flex flex-wrap items-baseline gap-1.5">
                   <span className="font-display text-3xl sm:text-4xl font-extrabold text-[#C60000] tabular-nums">
                     {formatPrice(product.price)}
                   </span>
                   <span className="text-sm font-bold text-[#1E0303]">{currency}</span>
-                  {product.unit && (
-                    <span className="text-xs text-[#7D6660] mr-1">/ {product.unit}</span>
+                  {subKiloOffer ? (
+                    <span className="text-xs font-bold text-[#0369A1] mr-1 tabular-nums">
+                      / {product.priceBaseGrams} غرام
+                      {!hideMethod && ` (الكيلو: ${formatPrice(effectiveUnitPrice)} ${currency})`}
+                    </span>
+                  ) : (
+                    unitWithCountLabel && (
+                      <span className="text-xs font-bold text-[#523E3A] mr-1 tabular-nums">
+                        / {unitWithCountLabel}
+                      </span>
+                    )
                   )}
                 </div>
                 {product.oldPrice && product.oldPrice > product.price && (
@@ -158,8 +296,8 @@ export function ProductDetailModal({
                 <p className="font-display text-xl font-extrabold text-amber-700">
                   السعر قيد التحديد
                 </p>
-                {product.unit && (
-                  <p className="text-xs text-[#7D6660]">الوحدة: {product.unit}</p>
+                {unitWithCountLabel && (
+                  <p className="text-xs text-[#7D6660] tabular-nums">الوحدة: {unitWithCountLabel}</p>
                 )}
               </div>
             )}
@@ -201,8 +339,228 @@ export function ProductDetailModal({
             </div>
           )}
 
-          {/* Close Action */}
-          <div className="mt-auto pt-2">
+          {/* Related / Alternative Products */}
+          {relatedMatches.length > 0 && onSelectProduct && (
+            <div className="mb-5 border-t border-[#F3ECE6] pt-4 space-y-2.5">
+              <h3 className="text-xs sm:text-sm font-bold text-[#1E0303]">
+                منتجات مشابهة وبدائل مقترحة
+              </h3>
+              <div className="grid grid-cols-2 gap-2">
+                {relatedMatches.slice(0, 4).map(({ product: alt, reason }) => (
+                  <button
+                    key={alt.id}
+                    type="button"
+                    onClick={() => onSelectProduct(alt)}
+                    className="flex items-center gap-2 rounded-xl border border-[#E6DDD5] bg-[#FAF6F2] p-2 text-right transition-colors hover:border-[#B80000] hover:bg-white cursor-pointer"
+                  >
+                    <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-[#F3F6FB] border border-[#E6DDD5]">
+                      <ProductImage
+                        src={alt.imageUrl}
+                        alt={alt.name}
+                        fallbackKind={alt.fallbackKind}
+                        className="h-full w-full"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[11px] font-bold text-[#1E0303]">{alt.name}</p>
+                      <p className="text-[10px] text-[#0369A1] font-semibold truncate">{reason}</p>
+                      <p className="text-[11px] font-extrabold text-[#C60000] tabular-nums">
+                        {alt.price > 0 ? `${formatPrice(alt.price)} ${currency}` : 'قيد التحديد'}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Action Buttons */}
+          <div className="mt-auto space-y-2.5 pt-2">
+            {onAddToShoppingList && (
+              <div className="rounded-xl border border-[#CFE3CC] bg-[#F5FAF4] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold text-[#1E0303]">
+                      {hideMethod
+                        ? 'الكمية المطلوبة'
+                        : methodMeta.allowsDecimals
+                          ? `الكمية المطلوبة (${sellingByLabel})`
+                          : `العدد المطلوب (${sellingByLabel})`}
+                    </p>
+                    <p className="text-[11px] text-[#523E3A]">
+                      {hideMethod
+                        ? subKiloOffer
+                          ? `تبدأ الكمية من ${defaultQtyNumber} (${product.priceBaseGrams} غرام) ويمكنك الزيادة تدريجياً`
+                          : methodMeta.allowsDecimals
+                            ? 'يمكنك تعديل الكمية بالزيادة أو النقصان حسب حاجتك'
+                            : 'يُطلب هذا الصنف بأعداد صحيحة فقط'
+                        : subKiloOffer
+                          ? `تبدأ الكمية من ${defaultQtyNumber} كغم (${product.priceBaseGrams} غرام) ويمكنك الزيادة بالكيلو · سعر الكيلو ${formatPrice(effectiveUnitPrice)} ${currency}`
+                          : methodMeta.allowsDecimals
+                            ? `يمكنك إدخال أوزان أو كميات عشرية مثل 0.5 أو 1.25 ${sellingUnitLabel}`
+                            : methodMeta.value === 'gram'
+                              ? 'يرجى اختيار أو إدخال الوزن بالغرام كعدد صحيح (مثل 250 أو 500)'
+                              : `يباع ${sellingByLabel} بأعداد صحيحة فقط (يُمنع إدخال الكسور)`}
+                      {product.weight ? ` · العبوة: ${product.weight}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5" dir="ltr">
+                      <button
+                        type="button"
+                        onClick={() => adjustQty(-methodMeta.step)}
+                        aria-label="تقليل الكمية"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#CFE3CC] bg-white text-[#1E0303] hover:bg-[#4D8B1E] hover:text-white cursor-pointer"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                      </button>
+                      <input
+                        type="text"
+                        inputMode={methodMeta.allowsDecimals ? 'decimal' : 'numeric'}
+                        value={qtyText}
+                        onChange={(e) => handleQtyChange(e.target.value)}
+                        onBlur={() => {
+                          if (!qtyText.trim()) {
+                            setQtyText(defaultQtyForProduct(product));
+                            setQtyError(null);
+                          }
+                        }}
+                        aria-label={hideMethod ? 'الكمية' : `الكمية (${sellingUnitLabel})`}
+                        className={`h-8 w-16 rounded-lg border bg-white px-2 text-center text-sm font-extrabold tabular-nums focus:outline-none ${
+                          qtyError
+                            ? 'border-[#B80000] text-[#B80000] focus:border-[#B80000]'
+                            : 'border-[#CFE3CC] text-[#1E0303] focus:border-[#4D8B1E]'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => adjustQty(methodMeta.step)}
+                        aria-label="زيادة الكمية"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#CFE3CC] bg-white text-[#1E0303] hover:bg-[#4D8B1E] hover:text-white cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {unitWithCountLabel && (
+                      <span className="text-xs font-extrabold text-[#1E0303] tabular-nums">
+                        {unitWithCountLabel}
+                        {effectiveUnitCount && selectedQty > 1 && !hideMethod
+                          ? ` (الإجمالي: ${formatQuantityWithSellingUnit(
+                              selectedQty * effectiveUnitCount,
+                              product.sellingMethod,
+                              product.customSellingUnit
+                            )})`
+                          : effectiveUnitCount && selectedQty > 1 && hideMethod
+                            ? ` (الإجمالي: ${selectedQty * effectiveUnitCount})`
+                            : ''}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {qtyError && (
+                  <p
+                    role="alert"
+                    className="rounded-lg border border-[#B80000]/30 bg-[#FDF0F0] px-2.5 py-1.5 text-[11px] font-bold text-[#9E0000]"
+                  >
+                    {qtyError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {methodMeta.presets.map((preset) => {
+                      const active =
+                        validation.valid && Math.abs(validation.value - preset.value) < 0.001;
+                      return (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          onClick={() => {
+                            setQtyText(formatRawQuantityNumber(preset.value));
+                            setQtyError(null);
+                          }}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#4D8B1E] bg-[#4D8B1E] text-white'
+                              : 'border-[#CFE3CC] bg-white text-[#2F6112] hover:bg-[#E7F4E4]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {lineSubtotal > 0 && (
+                    <p className="text-xs font-extrabold text-[#C60000] tabular-nums">
+                      الناتج: {formatPrice(lineSubtotal)} {currency}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {onToggleFavorite && (
+                <button
+                  type="button"
+                  onClick={() => onToggleFavorite(product.id)}
+                  className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-3 py-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                    isFavorite
+                      ? 'border-[#B80000] bg-[#B80000] text-white'
+                      : 'border-[#E6DDD5] bg-white text-[#1E0303] hover:border-[#B80000] hover:text-[#B80000]'
+                  }`}
+                >
+                  <Heart className={`h-4 w-4 ${isFavorite ? 'fill-current' : ''}`} />
+                  <span>{isFavorite ? 'في المفضلة' : 'أضف للمفضلة'}</span>
+                </button>
+              )}
+              {onAddToShoppingList && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const check = validateQuantityForMethod(
+                      qtyText,
+                      product.sellingMethod,
+                      product.customSellingUnit,
+                      { priceBaseGrams: product.priceBaseGrams, hideSellingMethod: hideMethod }
+                    );
+                    if (!check.valid) {
+                      setQtyError(check.error || 'الكمية غير متوافقة مع طريقة بيع المنتج.');
+                      return;
+                    }
+                    onAddToShoppingList(product, check.value);
+                    setQtyText(defaultQtyForProduct(product));
+                    setQtyError(null);
+                  }}
+                  disabled={!validation.valid}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#4D8B1E] bg-[#4D8B1E] px-3 py-2.5 text-xs font-bold text-white hover:brightness-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>
+                    {validation.valid
+                      ? `أضف ${formatCartQuantityDisplay(
+                          validation.value,
+                          product.sellingMethod,
+                          product.customSellingUnit,
+                          effectiveUnitCount,
+                          hideMethod,
+                          product.sellingUnitCountLabel
+                        )}`
+                      : 'تحقق من الكمية'}
+                  </span>
+                </button>
+              )}
+              <a
+                href={buildProductWhatsAppUrl(product, currency, storeName, publicUrl)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#25D366] px-3 py-2.5 text-xs font-bold text-white hover:brightness-95"
+              >
+                <Share2 className="h-4 w-4" />
+                <span>مشاركة واتساب</span>
+              </a>
+            </div>
             <button
               type="button"
               onClick={onClose}
