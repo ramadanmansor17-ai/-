@@ -18,7 +18,7 @@ import {
 } from 'firebase/firestore';
 import type { Category, DailyVisit, OfferFlyer, Product, StoreSettings } from '../types';
 import { DEFAULT_SETTINGS } from '../data/seed';
-import { normalizeBranchList } from '../utils/storage';
+import { normalizeBranchList, resolvePublicStoreUrl } from '../utils/storage';
 import {
   db,
   buildFirestoreErrorInfo,
@@ -74,11 +74,7 @@ function sanitizeSettingsPayload(settings: StoreSettings): DocumentData {
     phone: clampStr(settings.phone, 40, ''),
     address: clampStr(settings.address, 300, ''),
     openingHours: clampStr(settings.openingHours, 200, ''),
-    publicUrl: clampStr(
-      settings.publicUrl,
-      500,
-      typeof window !== 'undefined' ? window.location.origin : ''
-    ),
+    publicUrl: clampStr(resolvePublicStoreUrl(settings.publicUrl), 500, ''),
     isStoreClosed: Boolean(settings.isStoreClosed),
     closedMessage:
       clampStr(settings.closedMessage, 300, 'الرجاء الانتظار لحين وضع العروض') ||
@@ -200,10 +196,9 @@ function mapDocToSettings(data: DocumentData): StoreSettings {
     address: typeof data.address === 'string' ? data.address : DEFAULT_SETTINGS.address,
     openingHours:
       typeof data.openingHours === 'string' ? data.openingHours : DEFAULT_SETTINGS.openingHours,
-    publicUrl:
-      typeof data.publicUrl === 'string' && data.publicUrl.trim().length > 0
-        ? data.publicUrl
-        : DEFAULT_SETTINGS.publicUrl,
+    publicUrl: resolvePublicStoreUrl(
+      typeof data.publicUrl === 'string' ? data.publicUrl : undefined
+    ),
     isStoreClosed: Boolean(data.isStoreClosed),
     closedMessage:
       typeof data.closedMessage === 'string' && data.closedMessage.trim().length > 0

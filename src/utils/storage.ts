@@ -119,16 +119,43 @@ export function saveFlyers(flyers: OfferFlyer[]): boolean {
   return safeWrite(STORAGE_KEYS.flyers, flyers);
 }
 
+export function isPrivatePreviewUrl(url?: string): boolean {
+  if (!url || !url.trim()) return true;
+  const trimmed = url.trim().toLowerCase();
+  return (
+    trimmed.includes('ais-dev-') ||
+    trimmed.includes('ais-pre-') ||
+    trimmed.includes('emran-mall.example.com') ||
+    trimmed.includes('localhost') ||
+    trimmed.includes('127.0.0.1')
+  );
+}
+
+export function resolvePublicStoreUrl(storedUrl?: string): string {
+  const cleaned = typeof storedUrl === 'string' ? storedUrl.trim() : '';
+  const currentUrl =
+    typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '';
+
+  // Keep a valid public URL saved by the owner
+  if (cleaned && !isPrivatePreviewUrl(cleaned)) {
+    return cleaned;
+  }
+
+  // When running on the real published site, automatically replace any stale preview link
+  if (currentUrl && !isPrivatePreviewUrl(currentUrl)) {
+    return currentUrl;
+  }
+
+  return cleaned || currentUrl || DEFAULT_SETTINGS.publicUrl;
+}
+
 export function loadSettings(): StoreSettings {
   const stored = safeRead<Partial<StoreSettings> | null>(STORAGE_KEYS.settings, null);
   if (!stored) return DEFAULT_SETTINGS;
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
-    publicUrl:
-      stored.publicUrl && stored.publicUrl.trim().length > 0
-        ? stored.publicUrl
-        : DEFAULT_SETTINGS.publicUrl,
+    publicUrl: resolvePublicStoreUrl(stored.publicUrl),
   };
 }
 
