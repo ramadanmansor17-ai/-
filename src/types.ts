@@ -67,6 +67,12 @@ export interface StoreSettings {
   isStoreClosed?: boolean;
   closedMessage?: string;
   branches?: string[];
+  /** Optional local date-time string YYYY-MM-DDTHH:mm (Jordan time UTC+3) */
+  offerStartAt?: string;
+  /** Optional local date-time string YYYY-MM-DDTHH:mm (Jordan time UTC+3) */
+  offerEndAt?: string;
+  /** When false, hides the countdown timer from storefront visitors */
+  showOfferCountdown?: boolean;
 }
 
 export interface OfferFlyer {

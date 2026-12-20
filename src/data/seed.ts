@@ -1,4 +1,5 @@
 import type { Category, OfferFlyer, Product, StoreSettings } from '../types';
+import { DEFAULT_OFFER_END_AT, DEFAULT_OFFER_START_AT } from '../utils/offerTimer';
 
 export type { OfferFlyer };
 
@@ -20,6 +21,9 @@ export const DEFAULT_SETTINGS: StoreSettings = {
       : 'https://emran-mall.example.com',
   isStoreClosed: false,
   closedMessage: 'الرجاء الانتظار لحين وضع العروض',
+  offerStartAt: DEFAULT_OFFER_START_AT,
+  offerEndAt: DEFAULT_OFFER_END_AT,
+  showOfferCountdown: true,
 };
 
 export const OFFER_FLYERS: OfferFlyer[] = [

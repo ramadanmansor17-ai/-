@@ -46,6 +46,8 @@ import {
   saveSettings,
   setAdminSessionUnlocked,
 } from './utils/storage';
+import { formatOfferWindowArabic } from './utils/offerTimer';
+import { OfferCountdown } from './components/OfferCountdown';
 import { auth, googleProvider, OWNER_EMAIL } from './lib/firebase';
 import {
   deleteCategoryCloud,
@@ -306,6 +308,11 @@ export default function App() {
   const knownBranches = useMemo(
     () => collectKnownBranches(settings.branches, products),
     [settings.branches, products]
+  );
+
+  const offerWindowText = useMemo(
+    () => formatOfferWindowArabic(settings.offerStartAt, settings.offerEndAt),
+    [settings.offerStartAt, settings.offerEndAt]
   );
 
   // Customer-facing visible products (auto-hides inactive, expired & upcoming offers)
@@ -968,6 +975,17 @@ export default function App() {
       ) : hideOffersForCustomer ? (
         /* Full-page Styled Waiting Screen shown to ALL customers when the store is locked */
         <main className="relative flex flex-1 items-center justify-center overflow-hidden bg-gradient-to-b from-[#9B0303] via-[#5A0202] to-[#1B0202] px-4 py-16 text-white">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden"
+          >
+            <img
+              src="/assets/emran_bg_watermark.png"
+              alt=""
+              decoding="async"
+              className="h-[72%] max-h-[460px] w-auto object-contain opacity-[0.16] select-none"
+            />
+          </div>
           <SnowOverlay subtle />
           <div className="pointer-events-none absolute -top-24 -right-24 h-80 w-80 rounded-full bg-[#C60000]/35 blur-3xl" />
           <div className="pointer-events-none absolute -bottom-24 -left-24 h-80 w-80 rounded-full bg-white/10 blur-3xl" />
@@ -1014,10 +1032,23 @@ export default function App() {
           </div>
         </main>
       ) : (
-        <main className="flex-1">
+        <main className="relative flex-1">
+          {/* Transparent background golden emblem watermark across the storefront */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-0 z-0 flex items-center justify-center overflow-hidden pt-16 print-hide"
+          >
+            <img
+              src="/assets/emran_bg_watermark.png"
+              alt=""
+              decoding="async"
+              className="w-[240px] sm:w-[320px] lg:w-[380px] h-auto object-contain opacity-[0.14] select-none"
+            />
+          </div>
+
           {/* Owner-only Banner when store is locked */}
           {isAdminUnlocked && isStoreClosed && (
-            <div className="border-b border-[#B80000]/35 bg-[#FDF0F0]">
+            <div className="relative z-10 border-b border-[#B80000]/35 bg-[#FDF0F0]">
               <div className="mx-auto flex max-w-7xl flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-[#7A0404]">
                   <Lock className="h-4 w-4 shrink-0 text-[#B80000]" />
@@ -1038,7 +1069,7 @@ export default function App() {
           )}
 
           {/* Hero Campaign Section — EMRAN BIG SALE winter snow theme matching the magazine flyers */}
-          <section className="emran-hero-gradient relative overflow-hidden text-white">
+          <section className="emran-hero-gradient relative z-10 overflow-hidden text-white">
             <img
               src={HERO_IMAGE}
               alt={`عرض منتجات متجر ${settings.storeName}`}
@@ -1046,15 +1077,26 @@ export default function App() {
               className="absolute inset-0 h-full w-full object-cover opacity-18 mix-blend-luminosity"
             />
             <div className="absolute inset-0 bg-gradient-to-l from-[#7A0404]/82 via-[#9B0303]/55 to-[#1E0303]/78" />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden"
+            >
+              <img
+                src="/assets/emran_bg_watermark.png"
+                alt=""
+                decoding="async"
+                className="h-[82%] max-h-[380px] sm:max-h-[450px] w-auto object-contain opacity-[0.20] drop-shadow-[0_0_24px_rgba(253,224,71,0.16)] select-none"
+              />
+            </div>
             <div className="pointer-events-none absolute -top-24 -left-24 h-72 w-72 rounded-full bg-white/10 blur-3xl" />
             <SnowOverlay />
 
-            <div className="relative mx-auto max-w-7xl px-4 pt-12 pb-16 sm:px-6 sm:pt-16 sm:pb-24 lg:px-8 lg:pt-20 lg:pb-28">
-              <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between md:gap-10">
+            <div className="relative mx-auto max-w-7xl px-4 pt-8 pb-16 sm:px-6 sm:pt-12 sm:pb-24 lg:px-8 lg:pt-14 lg:pb-28">
+              <div className="flex flex-col gap-6 md:flex-row md:items-start md:justify-between md:gap-8">
                 <div className="flex-1 min-w-0">
-                  {/* Top row on mobile keeps the logo neatly on the left right next to the headline */}
-                  <div className="flex items-start justify-between gap-3 sm:gap-5">
-                    <div className="min-w-0 flex-1 max-w-2xl">
+                  {/* Top row on mobile keeps the logo big in the top-left corner opposite the badge & headline */}
+                  <div className="flex items-start justify-between gap-2 sm:gap-5">
+                    <div className="min-w-0 flex-1 max-w-2xl pt-2 sm:pt-1">
                       <div className="mb-3 flex flex-wrap items-center gap-2.5">
                         <span className="inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/12 px-3 py-1 text-[11px] sm:text-xs font-bold tracking-wider text-white backdrop-blur-xs">
                           <Snowflake className="h-3.5 w-3.5 text-[#FDE047]" />
@@ -1067,22 +1109,38 @@ export default function App() {
                       <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-extrabold leading-[1.2] tracking-tight text-white [text-wrap:balance] drop-shadow-[0_2px_10px_rgba(30,3,3,0.45)]">
                         أحدث عروض وأسعار {settings.storeName} بين يديك
                       </h1>
-                      <div className="mt-3 inline-flex items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/55 px-3.5 py-2 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
-                        <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
-                        <span>وقت العرض: من 19/12 يوم السبت إلى 20/12 مساء يوم الأحد</span>
-                      </div>
                     </div>
 
-                    {/* Mobile / compact emblem card in top-left */}
-                    <div className="md:hidden shrink-0 rounded-2xl border border-[#FDE047]/45 bg-white p-2 shadow-[0_14px_32px_-10px_rgba(30,3,3,0.65)] ring-1 ring-white/40">
+                    {/* Mobile logo — larger, top-left corner, no white card box */}
+                    <div className="md:hidden relative shrink-0 -mt-2 -ml-1 flex items-center justify-center">
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -inset-4 rounded-full bg-[radial-gradient(closest-side,rgba(255,255,255,0.96)_0%,rgba(255,255,255,0.88)_58%,rgba(255,255,255,0.32)_82%,transparent_100%)]"
+                      />
                       <img
-                        src="/assets/emran_hero_logo.jpg"
+                        src="/assets/emran_hero_logo_nobg.png"
                         alt={`شعار ${settings.storeName}`}
                         decoding="async"
-                        className="h-[88px] w-[104px] object-contain"
+                        className="relative w-[132px] sm:w-[162px] h-auto object-contain drop-shadow-[0_2px_6px_rgba(255,255,255,0.85)]"
                       />
                     </div>
                   </div>
+
+                  {offerWindowText && (
+                    <div className="mt-3 inline-flex items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/55 px-3.5 py-2 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
+                      <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
+                      <span>وقت العرض: {offerWindowText}</span>
+                    </div>
+                  )}
+                  {settings.showOfferCountdown !== false && (
+                    <div className="mt-3.5">
+                      <OfferCountdown
+                        variant="hero"
+                        startAt={settings.offerStartAt}
+                        endAt={settings.offerEndAt}
+                      />
+                    </div>
+                  )}
 
                   <p className="mt-4 text-sm sm:text-base leading-7 text-white/90 max-w-xl">
                     تصفّح جميع المنتجات الطازجة والمواد التموينية والعروض الخاصة مباشرة من كاميرا هاتفك دون الحاجة لتحميل أي تطبيق أو إنشاء حساب.
@@ -1116,16 +1174,18 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Desktop / tablet emblem card on left side opposite text */}
-                <div className="hidden md:flex shrink-0 items-center justify-center">
-                  <div className="rounded-3xl border-2 border-[#FDE047]/45 bg-white p-4 lg:p-5 shadow-[0_24px_50px_-14px_rgba(30,3,3,0.72)] ring-4 ring-white/15 transition-transform duration-300 hover:scale-[1.02]">
-                    <img
-                      src="/assets/emran_hero_logo.jpg"
-                      alt={`شعار ${settings.storeName}`}
-                      decoding="async"
-                      className="w-[190px] lg:w-[245px] h-auto object-contain"
-                    />
-                  </div>
+                {/* Desktop / tablet logo — larger, anchored top-left, blended seamlessly with no boxy card */}
+                <div className="hidden md:flex shrink-0 self-start -mt-4 lg:-mt-6 -ml-2 items-center justify-center relative">
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-10 rounded-full bg-[radial-gradient(closest-side,rgba(255,255,255,0.97)_0%,rgba(255,255,255,0.90)_56%,rgba(255,255,255,0.34)_80%,transparent_100%)]"
+                  />
+                  <img
+                    src="/assets/emran_hero_logo_nobg.png"
+                    alt={`شعار ${settings.storeName}`}
+                    decoding="async"
+                    className="relative w-[250px] lg:w-[320px] xl:w-[350px] h-auto object-contain drop-shadow-[0_2px_10px_rgba(255,255,255,0.9)] transition-transform duration-300 hover:scale-[1.03]"
+                  />
                 </div>
               </div>
             </div>
@@ -1206,14 +1266,16 @@ export default function App() {
 
           {storeTab === 'magazine' ? (
             /* Standalone Tab 1: مجلة عروض عمران مول */
-            <section id="posters-gallery" className="bg-[#F0F5FB]">
+            <section id="posters-gallery" className="relative z-10 bg-transparent">
               <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
                 <div className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
                   <div>
-                    <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#B80000] mb-1">
-                      <Snowflake className="h-3.5 w-3.5" />
-                      <span>من 19/12 يوم السبت إلى 20/12 مساء يوم الأحد</span>
-                    </p>
+                    {offerWindowText && (
+                      <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#B80000] mb-1">
+                        <Snowflake className="h-3.5 w-3.5" />
+                        <span>{offerWindowText}</span>
+                      </p>
+                    )}
                     <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-[#1E0303]">
                       مجلة عروض عمران مول
                     </h2>
@@ -1393,7 +1455,7 @@ export default function App() {
           ) : (
             /* Standalone Tab 2: Search, Categories & Separate Product Cards */
             <>
-              <section id="categories-bar" className="border-b border-[#E6DDD5] bg-white">
+              <section id="categories-bar" className="relative z-20 border-b border-[#E6DDD5] bg-white">
                 <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8 space-y-4">
                   {/* Search & Sort Row */}
                   <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -1652,7 +1714,7 @@ export default function App() {
                 </div>
               </section>
 
-              <section id="catalog" className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+              <section id="catalog" className="relative z-10 mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
                 {isAdminUnlocked && hasOutdatedCloudCatalog && (
                   <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-[#B80000]/40 bg-[#FDF0F0] p-4 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
@@ -1684,7 +1746,9 @@ export default function App() {
                         : categoryMap.get(selectedCategoryId) || 'المنتجات'}
                     </h2>
                     <p className="mt-1 text-xs sm:text-sm text-[#7D6660]">
-                      وقت العرض: من 19/12 يوم السبت إلى 20/12 مساء يوم الأحد — اضغط على أي منتج لعرض تفاصيله.
+                      {offerWindowText
+                        ? `وقت العرض: ${offerWindowText} — اضغط على أي منتج لعرض تفاصيله.`
+                        : 'اضغط على أي منتج لعرض تفاصيله.'}
                     </p>
                   </div>
                   <div className="flex items-center gap-3">
@@ -1844,7 +1908,7 @@ export default function App() {
           )}
 
           {/* Store Info Band */}
-          <section id="about-store" className="border-t border-[#DCE6F2] bg-[#E6EFF8]">
+          <section id="about-store" className="relative z-10 border-t border-[#DCE6F2] bg-[#E6EFF8]">
             <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
               <div className="grid gap-8 md:grid-cols-3">
                 <div className="space-y-2">
@@ -1883,14 +1947,14 @@ export default function App() {
       )}
 
       {/* Signature Crimson Flyer Strip + Deep Burgundy-Espresso Footer */}
-      <div className="border-t border-white/15 bg-gradient-to-l from-[#B80000] via-[#8F0303] to-[#B80000] text-white print-hide">
+      <div className="relative z-10 border-t border-white/15 bg-gradient-to-l from-[#B80000] via-[#8F0303] to-[#B80000] text-white print-hide">
         <div className="mx-auto flex max-w-7xl items-center justify-center gap-3 px-4 py-2.5 text-center text-xs sm:text-sm font-bold">
           <Snowflake className="h-3.5 w-3.5 text-[#FDE047] shrink-0" />
           <span>سفرتكم عَمرانة ... مع عِمران مول</span>
           <Snowflake className="h-3.5 w-3.5 text-[#FDE047] shrink-0" />
         </div>
       </div>
-      <footer className="border-t border-[#3E0202] bg-[#1E0303] text-white print-hide">
+      <footer className="relative z-10 border-t border-[#3E0202] bg-[#1E0303] text-white print-hide">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-4 py-7 text-center sm:flex-row sm:px-6 sm:text-right lg:px-8">
           <div>
             <p className="font-display text-base font-extrabold">{settings.storeName}</p>
@@ -1946,6 +2010,7 @@ export default function App() {
           selectedProduct ? categoryMap.get(selectedProduct.categoryId) || 'منتجات متنوعة' : ''
         }
         currency={settings.currency}
+        offerWindowText={offerWindowText}
         onClose={() => setSelectedProduct(null)}
       />
 

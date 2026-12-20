@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Plus,
   Search,
@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   BarChart3,
   MapPin,
+  Clock,
 } from 'lucide-react';
 import type {
   AdminTab,
@@ -50,6 +51,14 @@ import { ProductImage } from './ProductImage';
 import { ProductFormModal } from './ProductFormModal';
 import { QRCodePanel } from './QRCodePanel';
 import { DailyVisitsPanel } from './DailyVisitsPanel';
+import { OfferCountdown } from './OfferCountdown';
+import {
+  formatOfferWindowArabic,
+  getJordanEndOfDay,
+  normalizeOfferDateTime,
+  parseOfferDateTimeMs,
+  shiftOfferDateTimeByHours,
+} from '../utils/offerTimer';
 
 interface AdminDashboardProps {
   products: Product[];
@@ -146,8 +155,24 @@ export function AdminDashboard({
 
   // Settings state
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
+  const [offerStartDraft, setOfferStartDraft] = useState<string>(
+    normalizeOfferDateTime(settings.offerStartAt)
+  );
+  const [offerEndDraft, setOfferEndDraft] = useState<string>(
+    normalizeOfferDateTime(settings.offerEndAt)
+  );
+  const [showCountdownDraft, setShowCountdownDraft] = useState<boolean>(
+    settings.showOfferCountdown !== false
+  );
+  const [offerTimerError, setOfferTimerError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setOfferStartDraft(normalizeOfferDateTime(settings.offerStartAt));
+    setOfferEndDraft(normalizeOfferDateTime(settings.offerEndAt));
+    setShowCountdownDraft(settings.showOfferCountdown !== false);
+  }, [settings.offerStartAt, settings.offerEndAt, settings.showOfferCountdown]);
 
   const categoryMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -268,8 +293,40 @@ export function AdminDashboard({
       currency: settingsDraft.currency.trim() || 'ر.س',
       publicUrl: settingsDraft.publicUrl.trim() || window.location.origin,
       branches: normalizeBranchList(settingsDraft.branches ?? settings.branches, 20),
+      offerStartAt: normalizeOfferDateTime(settings.offerStartAt),
+      offerEndAt: normalizeOfferDateTime(settings.offerEndAt),
+      showOfferCountdown: settings.showOfferCountdown !== false,
     });
     onNotify('تم حفظ إعدادات المتجر.');
+  };
+
+  const handleSaveOfferTimer = (e: FormEvent) => {
+    e.preventDefault();
+    const normStart = normalizeOfferDateTime(offerStartDraft);
+    const normEnd = normalizeOfferDateTime(offerEndDraft);
+    const startMs = parseOfferDateTimeMs(normStart);
+    const endMs = parseOfferDateTimeMs(normEnd);
+
+    if (startMs !== null && endMs !== null && endMs <= startMs) {
+      setOfferTimerError('يجب أن يكون وقت نهاية العرض بعد وقت البداية.');
+      return;
+    }
+
+    setOfferTimerError(null);
+    const nextSettings: StoreSettings = {
+      ...settings,
+      offerStartAt: normStart,
+      offerEndAt: normEnd,
+      showOfferCountdown: showCountdownDraft,
+    };
+    onSaveSettings(nextSettings);
+    setSettingsDraft((prev) => ({
+      ...prev,
+      offerStartAt: normStart,
+      offerEndAt: normEnd,
+      showOfferCountdown: showCountdownDraft,
+    }));
+    onNotify('تم حفظ بداية ونهاية العرض وتحديث المؤقت التنازلي للزبائن.');
   };
 
   const handleAddManagedBranch = (e: FormEvent) => {
@@ -323,7 +380,17 @@ export function AdminDashboard({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className="flex items-center gap-1.5 rounded-lg border border-[#B80000]/30 bg-[#FDF0F0] px-3.5 py-2.5 text-sm font-bold text-[#7A0404] transition-colors hover:bg-[#B80000] hover:text-white cursor-pointer whitespace-nowrap"
+            title="تعديل بداية ونهاية العرض والمؤقت التنازلي"
+          >
+            <Clock className="h-4 w-4" />
+            <span>مؤقت العرض</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -1036,6 +1103,147 @@ export function AdminDashboard({
       {/* ==================== TAB 4: SETTINGS & BACKUP ==================== */}
       {activeTab === 'settings' && (
         <section className="grid gap-6 lg:grid-cols-12">
+          {/* Offer Countdown & Window Editor */}
+          <form
+            onSubmit={handleSaveOfferTimer}
+            className="lg:col-span-12 rounded-xl border border-[#B80000]/25 bg-white p-5 sm:p-6 shadow-xs"
+          >
+            <div className="grid gap-6 lg:grid-cols-12 lg:items-center">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Clock className="h-5 w-5 text-[#B80000]" />
+                      <h2 className="font-display text-lg font-extrabold text-[#1E0303]">
+                        مؤقت وبداية ونهاية العرض
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs leading-5 text-[#523E3A]">
+                      حدّد تاريخ ووقت بداية ونهاية العرض بتوقيت الأردن (UTC+3). يظهر العد التنازلي مباشرة للزبائن بالأيام والساعات والدقائق والثواني ويمكنك تعديله في أي وقت.
+                    </p>
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showCountdownDraft}
+                    onChange={(e) => setShowCountdownDraft(e.target.checked)}
+                    className="h-4 w-4 rounded border-[#D6C9BE] text-[#B80000] accent-[#B80000]"
+                  />
+                  <span className="text-xs sm:text-sm font-bold text-[#1E0303]">
+                    إظهار مؤقت العد التنازلي للزبائن في الواجهة الرئيسية
+                  </span>
+                </label>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="offer-start-at"
+                      className="block text-xs font-bold text-[#1E0303]"
+                    >
+                      بداية العرض (التاريخ والوقت)
+                    </label>
+                    <input
+                      id="offer-start-at"
+                      type="datetime-local"
+                      dir="ltr"
+                      value={offerStartDraft}
+                      onChange={(e) => {
+                        setOfferStartDraft(e.target.value);
+                        setOfferTimerError(null);
+                      }}
+                      className="w-full rounded-lg border border-[#E6DDD5] px-3.5 py-2.5 text-sm text-[#1E0303] focus:border-[#B80000] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="offer-end-at"
+                      className="block text-xs font-bold text-[#1E0303]"
+                    >
+                      نهاية العرض (التاريخ والوقت)
+                    </label>
+                    <input
+                      id="offer-end-at"
+                      type="datetime-local"
+                      dir="ltr"
+                      value={offerEndDraft}
+                      onChange={(e) => {
+                        setOfferEndDraft(e.target.value);
+                        setOfferTimerError(null);
+                      }}
+                      className="w-full rounded-lg border border-[#E6DDD5] px-3.5 py-2.5 text-sm text-[#1E0303] focus:border-[#B80000] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {offerTimerError && (
+                  <p className="rounded-lg border border-[#B80000]/30 bg-[#FDF0F0] px-3.5 py-2 text-xs font-bold text-[#7A0404]">
+                    {offerTimerError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-[#B80000] px-5 py-2.5 text-sm font-bold text-white transition-colors hover:bg-[#7A0404] cursor-pointer"
+                  >
+                    حفظ وقت العرض
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const base = offerEndDraft || offerStartDraft;
+                      setOfferEndDraft(shiftOfferDateTimeByHours(base, 24));
+                      setOfferTimerError(null);
+                    }}
+                    className="rounded-lg border border-[#E6DDD5] bg-[#FAF6F2] px-3.5 py-2.5 text-xs font-bold text-[#1E0303] hover:bg-[#E6DDD5] cursor-pointer"
+                  >
+                    +24 ساعة للنهاية
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfferEndDraft(getJordanEndOfDay(offerEndDraft || offerStartDraft));
+                      setOfferTimerError(null);
+                    }}
+                    className="rounded-lg border border-[#E6DDD5] bg-[#FAF6F2] px-3.5 py-2.5 text-xs font-bold text-[#1E0303] hover:bg-[#E6DDD5] cursor-pointer"
+                  >
+                    نهاية اليوم (11:59 م)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfferStartDraft('');
+                      setOfferEndDraft('');
+                      setOfferTimerError(null);
+                    }}
+                    className="rounded-lg px-3 py-2.5 text-xs font-semibold text-[#7D6660] hover:text-[#B80000] cursor-pointer"
+                  >
+                    مسح التواريخ
+                  </button>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 flex flex-col items-start lg:items-center gap-2.5 rounded-xl border border-[#E6DDD5] bg-[#FAF6F2] p-4">
+                <span className="text-[11px] font-bold text-[#7D6660]">
+                  معاينة مباشرة للمؤقت التنازلي
+                </span>
+                <OfferCountdown
+                  variant="admin"
+                  startAt={offerStartDraft}
+                  endAt={offerEndDraft}
+                />
+                {formatOfferWindowArabic(offerStartDraft, offerEndDraft) && (
+                  <p className="text-center text-xs font-semibold text-[#523E3A] leading-5">
+                    {formatOfferWindowArabic(offerStartDraft, offerEndDraft)}
+                  </p>
+                )}
+              </div>
+            </div>
+          </form>
+
           {/* Store Settings */}
           <form
             onSubmit={handleSaveSettingsSubmit}

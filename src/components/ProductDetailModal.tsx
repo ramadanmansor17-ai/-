@@ -12,6 +12,7 @@ interface ProductDetailModalProps {
   product: Product | null;
   categoryName: string;
   currency: string;
+  offerWindowText?: string;
   onClose: () => void;
 }
 
@@ -19,6 +20,7 @@ export function ProductDetailModal({
   product,
   categoryName,
   currency,
+  offerWindowText,
   onClose,
 }: ProductDetailModalProps) {
   useEffect(() => {
@@ -56,7 +58,7 @@ export function ProductDetailModal({
     isCurrentWeekendSale
       ? {
           label: 'وقت العرض',
-          value: 'من 19/12 يوم السبت إلى 20/12 مساء يوم الأحد',
+          value: offerWindowText || 'من 19/12 يوم السبت إلى 20/12 مساء يوم الأحد',
           Icon: Calendar,
         }
       : null,

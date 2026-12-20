@@ -56,6 +56,22 @@
           "type": "array",
           "description": "Optional list of managed mall branch names (max 20 entries)."
         },
+        "offerStartAt": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$",
+          "description": "Optional local date-time (YYYY-MM-DDTHH:mm, Jordan UTC+3) when the active offer starts."
+        },
+        "offerEndAt": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$",
+          "description": "Optional local date-time (YYYY-MM-DDTHH:mm, Jordan UTC+3) when the active offer ends."
+        },
+        "showOfferCountdown": {
+          "type": "boolean",
+          "description": "Controls whether the live offer countdown timer is displayed on the storefront."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",

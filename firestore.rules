@@ -63,6 +63,14 @@ service cloud.firestore {
       );
     }
 
+    function isOptionalDateTimeString(data, key) {
+      return !(key in data) || (
+        data[key] is string &&
+        data[key].size() <= 32 &&
+        data[key].matches('^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$')
+      );
+    }
+
     // ==================== VALIDATION BLUEPRINTS ====================
     function isValidStoreSettings(data) {
       return data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
@@ -75,6 +83,9 @@ service cloud.firestore {
         data.isStoreClosed is bool &&
         data.closedMessage is string && data.closedMessage.size() >= 1 && data.closedMessage.size() <= 300 &&
         isOptionalStringList(data, 'branches', 20) &&
+        isOptionalDateTimeString(data, 'offerStartAt') &&
+        isOptionalDateTimeString(data, 'offerEndAt') &&
+        isOptionalBool(data, 'showOfferCountdown') &&
         data.updatedAt is timestamp &&
         data.updatedAt == request.time;
     }
@@ -163,7 +174,8 @@ service cloud.firestore {
         ]) &&
         incoming().keys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
-          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches', 'updatedAt'
+          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
+          'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
         ]) &&
         isValidStoreSettings(incoming()) &&
         isAdmin();
@@ -174,7 +186,8 @@ service cloud.firestore {
         isValidStoreSettings(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
-          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches', 'updatedAt'
+          'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
+          'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
         ]) &&
         isAdmin();
 

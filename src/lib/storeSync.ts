@@ -19,6 +19,7 @@ import {
 import type { Category, DailyVisit, OfferFlyer, Product, StoreSettings } from '../types';
 import { DEFAULT_SETTINGS } from '../data/seed';
 import { normalizeBranchList, resolvePublicStoreUrl } from '../utils/storage';
+import { normalizeOfferDateTime } from '../utils/offerTimer';
 import {
   db,
   buildFirestoreErrorInfo,
@@ -79,6 +80,9 @@ function sanitizeSettingsPayload(settings: StoreSettings): DocumentData {
     closedMessage:
       clampStr(settings.closedMessage, 300, 'الرجاء الانتظار لحين وضع العروض') ||
       'الرجاء الانتظار لحين وضع العروض',
+    offerStartAt: normalizeOfferDateTime(settings.offerStartAt),
+    offerEndAt: normalizeOfferDateTime(settings.offerEndAt),
+    showOfferCountdown: settings.showOfferCountdown !== false,
     updatedAt: serverTimestamp(),
   };
   if (branches.length > 0) {
@@ -205,6 +209,16 @@ function mapDocToSettings(data: DocumentData): StoreSettings {
         ? data.closedMessage
         : 'الرجاء الانتظار لحين وضع العروض',
     branches: normalizeBranchList(data.branches, 20),
+    offerStartAt:
+      'offerStartAt' in data && typeof data.offerStartAt === 'string'
+        ? normalizeOfferDateTime(data.offerStartAt)
+        : DEFAULT_SETTINGS.offerStartAt,
+    offerEndAt:
+      'offerEndAt' in data && typeof data.offerEndAt === 'string'
+        ? normalizeOfferDateTime(data.offerEndAt)
+        : DEFAULT_SETTINGS.offerEndAt,
+    showOfferCountdown:
+      typeof data.showOfferCountdown === 'boolean' ? data.showOfferCountdown : true,
   };
 }
 
