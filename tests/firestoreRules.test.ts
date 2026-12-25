@@ -20,13 +20,71 @@ import {
 
 const DEMO_PROJECT_ID = 'demo-emran-mall-rules-test';
 const OWNER_EMAIL = 'ramadanmansor17@gmail.com';
+const SECONDARY_ADMIN_UID = 'admin-uid-2';
+const SECONDARY_ADMIN_EMAIL = 'helper@emranmall.example';
+
 const VALID_BASE64 = 'data:image/jpeg;base64,' + 'A'.repeat(256);
 const VALID_BASE64_2 = 'data:image/webp;base64,' + 'B'.repeat(256);
 const OVERSIZED_BASE64 = 'data:image/jpeg;base64,' + 'C'.repeat(300001);
 const VALID_HASH = 'a1b2c3d4e5f60718';
 const VALID_HASH_2 = 'deadbeefcafebabe';
+const VALID_SCRYPT = `scrypt:${'a'.repeat(64)}:${'b'.repeat(128)}`;
+const VALID_VAULT_KEY = 'f'.repeat(64);
+const DATE_KEY = '2026-12-25';
+const DATE_KEY_2 = '2026-12-26';
+const CLIENT_PAST_TS = Timestamp.fromDate(new Date('2025-01-01T00:00:00Z'));
 
-function validImagePayload(overrides?: Record<string, unknown>): Record<string, unknown> {
+function settingsPayload(overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    storeName: 'عمران مول',
+    storeSubtitle: 'Emran mall',
+    currency: 'JD',
+    phone: '0790000000',
+    address: 'عمان - الأردن',
+    openingHours: '09:00 - 23:00',
+    publicUrl: 'https://emranmall.example',
+    isStoreClosed: false,
+    closedMessage: 'الرجاء الانتظار لحين وضع العروض',
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function categoryPayload(id: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    name: 'مواد غذائية',
+    isHidden: false,
+    sortOrder: 100,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function productPayload(id: string, categoryId = 'cat-1', overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    imageUrl: '',
+    imageRef: id,
+    imageHash: VALID_HASH,
+    fallbackKind: 'pantry',
+    name: 'أرز بسمتي',
+    price: 5.5,
+    oldPrice: 6.5,
+    categoryId,
+    sellingMethod: 'bag',
+    isActive: true,
+    isSpecialOffer: true,
+    isNew: false,
+    sortOrder: 100,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function imagePayload(overrides?: Record<string, unknown>): Record<string, unknown> {
   return {
     imageBase64: VALID_BASE64,
     imageHash: VALID_HASH,
@@ -35,7 +93,20 @@ function validImagePayload(overrides?: Record<string, unknown>): Record<string, 
   };
 }
 
-function validAdminPayload(overrides?: Record<string, unknown>): Record<string, unknown> {
+function flyerPayload(id: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    imageUrl: VALID_BASE64,
+    title: 'صفحة عروض 1',
+    subtitle: 'عروض الأسبوع',
+    categoryId: 'cat-1',
+    sortOrder: 100,
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function adminPayload(overrides?: Record<string, unknown>): Record<string, unknown> {
   return {
     email: 'newadmin@emranmall.example',
     role: 'admin',
@@ -44,12 +115,84 @@ function validAdminPayload(overrides?: Record<string, unknown>): Record<string, 
   };
 }
 
-async function seedStoreState(
+function dailyVisitCreatePayload(dateKey: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    date: dateKey,
+    count: 1,
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function searchStatsCreatePayload(dateKey: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    date: dateKey,
+    textCount: 1,
+    voiceCount: 0,
+    imageCount: 0,
+    assistantCount: 0,
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function searchQueryCreatePayload(id: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    query: 'أرز بسمتي',
+    count: 1,
+    zeroResultCount: 0,
+    lastChannel: 'text',
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function productSearchCreatePayload(productId: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    productId,
+    name: 'أرز بسمتي',
+    count: 1,
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function securityLogPayload(id: string, actorEmail: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    category: 'admin_action',
+    action: 'price_updated',
+    severity: 'info',
+    actorEmail,
+    targetId: 'prod-1',
+    details: 'تحديث سعر المنتج لاختبار القواعد',
+    createdAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function adminVaultPayload(overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    version: 1,
+    passwordHash: VALID_SCRYPT,
+    twoFactorEnabled: false,
+    recoveryCodeHashes: [VALID_SCRYPT],
+    keyMode: 'env',
+    updatedAtIso: '2026-12-25T00:00:00.000Z',
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+async function seedAllCollections(
   testEnv: RulesTestEnvironment,
-  options: { isStoreClosed: boolean; seedImageId?: string; secondaryAdminUid?: string }
+  isStoreClosed: boolean
 ): Promise<void> {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
+    const now = Timestamp.now();
+
     await setDoc(doc(db, 'settings', 'store'), {
       storeName: 'عمران مول',
       storeSubtitle: 'Emran mall',
@@ -57,25 +200,112 @@ async function seedStoreState(
       phone: '0790000000',
       address: 'عمان',
       openingHours: '9-11',
-      publicUrl: 'https://example.com',
-      isStoreClosed: options.isStoreClosed,
+      publicUrl: 'https://emranmall.example',
+      isStoreClosed,
       closedMessage: 'الرجاء الانتظار لحين وضع العروض',
-      updatedAt: Timestamp.now(),
+      updatedAt: now,
     });
-    if (options.seedImageId) {
-      await setDoc(doc(db, 'productImages', options.seedImageId), {
-        imageBase64: VALID_BASE64,
-        imageHash: VALID_HASH,
-        updatedAt: Timestamp.now(),
-      });
-    }
-    if (options.secondaryAdminUid) {
-      await setDoc(doc(db, 'admins', options.secondaryAdminUid), {
-        email: 'helper@emranmall.example',
-        role: 'admin',
-        createdAt: Timestamp.now(),
-      });
-    }
+
+    await setDoc(doc(db, 'admins', SECONDARY_ADMIN_UID), {
+      email: SECONDARY_ADMIN_EMAIL,
+      role: 'admin',
+      createdAt: now,
+    });
+
+    await setDoc(doc(db, 'categories', 'cat-1'), {
+      id: 'cat-1',
+      name: 'مواد غذائية',
+      isHidden: false,
+      sortOrder: 100,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'products', 'prod-1'), {
+      id: 'prod-1',
+      imageUrl: '',
+      imageRef: 'prod-1',
+      imageHash: VALID_HASH,
+      fallbackKind: 'pantry',
+      name: 'أرز بسمتي',
+      price: 5.5,
+      oldPrice: 6.5,
+      categoryId: 'cat-1',
+      sellingMethod: 'bag',
+      isActive: true,
+      isSpecialOffer: true,
+      isNew: false,
+      sortOrder: 100,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'productImages', 'prod-1'), {
+      imageBase64: VALID_BASE64,
+      imageHash: VALID_HASH,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'flyers', 'flyer-1'), {
+      id: 'flyer-1',
+      imageUrl: VALID_BASE64,
+      title: 'مجلة العروض',
+      subtitle: 'صفحة 1',
+      categoryId: 'cat-1',
+      sortOrder: 100,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'dailyVisits', DATE_KEY), {
+      date: DATE_KEY,
+      count: 5,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'searchStats', DATE_KEY), {
+      date: DATE_KEY,
+      textCount: 3,
+      voiceCount: 1,
+      imageCount: 0,
+      assistantCount: 2,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'searchQueries', 'q-1'), {
+      id: 'q-1',
+      query: 'زيت زيتون',
+      count: 2,
+      zeroResultCount: 0,
+      lastChannel: 'text',
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'productSearches', 'prod-1'), {
+      productId: 'prod-1',
+      name: 'أرز بسمتي',
+      count: 3,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'securityLogs', 'log-1'), {
+      id: 'log-1',
+      category: 'admin_action',
+      action: 'seed',
+      severity: 'info',
+      actorEmail: OWNER_EMAIL,
+      details: 'سجل ابتدائي',
+      createdAt: now,
+    });
+
+    await setDoc(doc(db, 'adminVault', 'config'), {
+      version: 1,
+      passwordHash: VALID_SCRYPT,
+      twoFactorEnabled: false,
+      recoveryCodeHashes: [VALID_SCRYPT],
+      keyMode: 'env',
+      updatedAtIso: '2026-12-25T00:00:00.000Z',
+      updatedAt: now,
+    });
   });
 }
 
@@ -96,479 +326,475 @@ async function main(): Promise<void> {
   let failed = 0;
   const failures: string[] = [];
 
-  async function runCase(name: string, fn: () => Promise<void>): Promise<void> {
+  async function runCase(group: string, name: string, fn: () => Promise<void>): Promise<void> {
+    const label = `[${group}] ${name}`;
     try {
       await fn();
       passed += 1;
-      console.log(`PASS: ${name}`);
+      console.log(`PASS: ${label}`);
     } catch (err) {
       failed += 1;
       const reason = err instanceof Error ? err.message : String(err);
-      failures.push(`${name}: ${reason}`);
-      console.error(`FAIL: ${name} -> ${reason}`);
+      failures.push(`${label}: ${reason}`);
+      console.error(`FAIL: ${label} -> ${reason}`);
     }
   }
 
   try {
     await testEnv.clearFirestore();
-    await seedStoreState(testEnv, {
-      isStoreClosed: false,
-      seedImageId: 'prod-1',
-      secondaryAdminUid: 'admin-uid-2',
-    });
+    await seedAllCollections(testEnv, false);
 
     const visitorDb = testEnv.unauthenticatedContext().firestore();
     const regularUserDb = testEnv
-      .authenticatedContext('user-1', {
-        email: 'visitor@example.com',
-        email_verified: true,
-      })
+      .authenticatedContext('user-1', { email: 'visitor@example.com', email_verified: true })
       .firestore();
     const unverifiedUserDb = testEnv
-      .authenticatedContext('unverified-uid', {
-        email: 'unverified@example.com',
-        email_verified: false,
-      })
+      .authenticatedContext('unverified-uid', { email: 'unverified@example.com', email_verified: false })
       .firestore();
     const unverifiedOwnerDb = testEnv
-      .authenticatedContext('owner-unverified', {
-        email: OWNER_EMAIL,
-        email_verified: false,
-      })
+      .authenticatedContext('owner-unverified', { email: OWNER_EMAIL, email_verified: false })
       .firestore();
-    const ownerAdminDb = testEnv
-      .authenticatedContext('owner-uid', {
-        email: OWNER_EMAIL,
-        email_verified: true,
-      })
+    const ownerDb = testEnv
+      .authenticatedContext('owner-uid', { email: OWNER_EMAIL, email_verified: true })
       .firestore();
-    const secondaryAdminDb = testEnv
-      .authenticatedContext('admin-uid-2', {
-        email: 'helper@emranmall.example',
-        email_verified: true,
-      })
+    const adminDb = testEnv
+      .authenticatedContext(SECONDARY_ADMIN_UID, { email: SECONDARY_ADMIN_EMAIL, email_verified: true })
       .firestore();
 
-    // ==================== /productImages/{productId} READ (GET / LIST) ====================
-    await runCase('productImages: visitor can get single doc when store is open', async () => {
-      await assertSucceeds(getDoc(doc(visitorDb, 'productImages', 'prod-1')));
+    // ==================== A. settings ====================
+    await runCase('settings', 'visitor can get settings/store', async () => {
+      await assertSucceeds(getDoc(doc(visitorDb, 'settings', 'store')));
     });
-
-    await runCase('productImages: invalid document ID denied on get', async () => {
-      await assertFails(getDoc(doc(visitorDb, 'productImages', 'bad!id')));
-      await assertFails(getDoc(doc(ownerAdminDb, 'productImages', 'bad!id')));
+    await runCase('settings', 'list denied for visitor, user, and owner', async () => {
+      await assertFails(getDocs(collection(visitorDb, 'settings')));
+      await assertFails(getDocs(collection(regularUserDb, 'settings')));
+      await assertFails(getDocs(collection(ownerDb, 'settings')));
     });
-
-    await runCase('productImages: visitor cannot list collection', async () => {
-      await assertFails(getDocs(collection(visitorDb, 'productImages')));
+    await runCase('settings', 'disallowed settings doc ID denied on get/write', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'settings', 'private')));
+      await assertFails(getDoc(doc(ownerDb, 'settings', 'private')));
+      await assertFails(setDoc(doc(ownerDb, 'settings', 'private'), settingsPayload()));
     });
-
-    await runCase('productImages: authenticated non-admin cannot list collection', async () => {
-      await assertFails(getDocs(collection(regularUserDb, 'productImages')));
+    await runCase('settings', 'regular user and unverified owner cannot update settings/store', async () => {
+      await assertFails(updateDoc(doc(visitorDb, 'settings', 'store'), { isStoreClosed: true, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(regularUserDb, 'settings', 'store'), { isStoreClosed: true, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(unverifiedOwnerDb, 'settings', 'store'), { isStoreClosed: true, updatedAt: serverTimestamp() }));
     });
-
-    await runCase('productImages: unverified owner cannot list collection', async () => {
-      await assertFails(getDocs(collection(unverifiedOwnerDb, 'productImages')));
-    });
-
-    await runCase('productImages: verified owner admin can list collection', async () => {
-      await assertSucceeds(getDocs(collection(ownerAdminDb, 'productImages')));
-    });
-
-    await runCase('productImages: verified secondary admin can list collection', async () => {
-      await assertSucceeds(getDocs(collection(secondaryAdminDb, 'productImages')));
-    });
-
-    // ==================== /productImages/{productId} UNAUTHORIZED WRITES ====================
-    await runCase('productImages: visitor cannot create doc', async () => {
-      await assertFails(setDoc(doc(visitorDb, 'productImages', 'prod-unauth'), validImagePayload()));
-    });
-
-    await runCase('productImages: visitor cannot update doc', async () => {
-      await assertFails(
-        updateDoc(doc(visitorDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: serverTimestamp(),
-        })
-      );
-    });
-
-    await runCase('productImages: visitor cannot delete doc', async () => {
-      await assertFails(deleteDoc(doc(visitorDb, 'productImages', 'prod-1')));
-    });
-
-    await runCase('productImages: authenticated non-admin cannot create, update, or delete', async () => {
-      await assertFails(setDoc(doc(regularUserDb, 'productImages', 'prod-user'), validImagePayload()));
-      await assertFails(
-        updateDoc(doc(regularUserDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      await assertFails(deleteDoc(doc(regularUserDb, 'productImages', 'prod-1')));
-    });
-
-    await runCase('productImages: unverified owner cannot create, update, or delete', async () => {
-      await assertFails(setDoc(doc(unverifiedOwnerDb, 'productImages', 'prod-unv'), validImagePayload()));
-      await assertFails(
-        updateDoc(doc(unverifiedOwnerDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      await assertFails(deleteDoc(doc(unverifiedOwnerDb, 'productImages', 'prod-1')));
-    });
-
-    // ==================== /productImages/{productId} ADMIN VALID CRUD ====================
-    await runCase('productImages: admin can create, update, and delete valid doc', async () => {
-      const ref = doc(ownerAdminDb, 'productImages', 'prod-admin-crud');
-      await assertSucceeds(setDoc(ref, validImagePayload()));
+    await runCase('settings', 'verified admin can update valid required and optional fields', async () => {
       await assertSucceeds(
-        updateDoc(ref, {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
+        setDoc(
+          doc(ownerDb, 'settings', 'store'),
+          settingsPayload({
+            branches: ['فرع عمان'],
+            savedCountLabels: ['حبة'],
+            offerStartAt: '2026-12-01T09:00',
+            offerEndAt: '2026-12-31T23:59',
+            showOfferCountdown: true,
+            isFlyersHidden: false,
+          })
+        )
+      );
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'settings', 'store'), {
+          isStoreClosed: false,
+          closedMessage: 'قريباً',
           updatedAt: serverTimestamp(),
         })
       );
+    });
+    await runCase('settings', 'reject invalid optional fields, extra fields, and client timestamp', async () => {
+      await assertFails(updateDoc(doc(ownerDb, 'settings', 'store'), { publicUrl: 'ftp://bad.url', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'settings', 'store'), { offerStartAt: 'not-a-date', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'settings', 'store'), { extraField: true, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'settings', 'store'), { storeName: '', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'settings', 'store'), { storeName: 'س', updatedAt: CLIENT_PAST_TS }));
+    });
+    await runCase('settings', 'delete denied even for owner', async () => {
+      await assertFails(deleteDoc(doc(ownerDb, 'settings', 'store')));
+    });
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await deleteDoc(doc(ctx.firestore(), 'settings', 'store'));
+    });
+    await runCase('settings', 'verified admin can create settings/store when absent and missing fields fail', async () => {
+      await assertFails(setDoc(doc(ownerDb, 'settings', 'store'), { storeName: 'عمران مول', updatedAt: serverTimestamp() }));
+      await assertFails(setDoc(doc(ownerDb, 'settings', 'store'), settingsPayload({ extra: 1 })));
+      await assertSucceeds(setDoc(doc(ownerDb, 'settings', 'store'), settingsPayload()));
+    });
+
+    // ==================== B. categories ====================
+    await runCase('categories', 'visitor can get and list when store is open', async () => {
+      await assertSucceeds(getDoc(doc(visitorDb, 'categories', 'cat-1')));
+      await assertSucceeds(getDocs(collection(visitorDb, 'categories')));
+    });
+    await runCase('categories', 'non-admins cannot create, update, or delete', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'categories', 'cat-v'), categoryPayload('cat-v')));
+      await assertFails(setDoc(doc(regularUserDb, 'categories', 'cat-u'), categoryPayload('cat-u')));
+      await assertFails(setDoc(doc(unverifiedOwnerDb, 'categories', 'cat-uo'), categoryPayload('cat-uo')));
+      await assertFails(updateDoc(doc(regularUserDb, 'categories', 'cat-1'), { name: 'معدل', updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(regularUserDb, 'categories', 'cat-1')));
+    });
+    await runCase('categories', 'verified admin can create, update, and delete valid category', async () => {
+      const ref = doc(adminDb, 'categories', 'cat-temp');
+      await assertSucceeds(setDoc(ref, categoryPayload('cat-temp')));
+      await assertSucceeds(updateDoc(ref, { name: 'مشروبات', isHidden: true, sortOrder: 250, updatedAt: serverTimestamp() }));
       await assertSucceeds(deleteDoc(ref));
     });
-
-    // ==================== /productImages/{productId} SCHEMA VALIDATION ====================
-    await runCase('productImages: reject extra field on create', async () => {
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-extra-c'),
-          validImagePayload({ extraField: 'not-allowed' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-extra-url'),
-          validImagePayload({ imageUrl: '' })
-        )
-      );
+    await runCase('categories', 'reject immutable id/createdAt changes and invalid values', async () => {
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { id: 'cat-other', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { createdAt: '2027-01-01', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { sortOrder: 10001, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { sortOrder: -1, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { sortOrder: 1.5, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { name: '', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { name: 'أ'.repeat(121), updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { isHidden: 'yes', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'categories', 'cat-1'), { extra: 'x', updatedAt: serverTimestamp() }));
+      await assertFails(setDoc(doc(ownerDb, 'categories', 'cat-miss'), { id: 'cat-miss', name: 'قسم' }));
+      await assertFails(setDoc(doc(ownerDb, 'categories', 'cat-mismatch'), categoryPayload('cat-wrong')));
     });
 
-    await runCase('productImages: reject extra field on update', async () => {
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          extraField: 'not-allowed',
-          updatedAt: serverTimestamp(),
-        })
-      );
+    // ==================== C. products ====================
+    await runCase('products', 'visitor can get and list when store is open', async () => {
+      await assertSucceeds(getDoc(doc(visitorDb, 'products', 'prod-1')));
+      await assertSucceeds(getDocs(collection(visitorDb, 'products')));
     });
-
-    await runCase('productImages: reject missing required fields on create', async () => {
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'productImages', 'prod-miss-b64'), {
-          imageHash: VALID_HASH,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'productImages', 'prod-miss-hash'), {
-          imageBase64: VALID_BASE64,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'productImages', 'prod-miss-time'), {
-          imageBase64: VALID_BASE64,
-          imageHash: VALID_HASH,
-        })
-      );
+    await runCase('products', 'non-admins cannot create, update, or delete', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'products', 'prod-v'), productPayload('prod-v')));
+      await assertFails(setDoc(doc(regularUserDb, 'products', 'prod-u'), productPayload('prod-u')));
+      await assertFails(setDoc(doc(unverifiedOwnerDb, 'products', 'prod-uo'), productPayload('prod-uo')));
+      await assertFails(updateDoc(doc(regularUserDb, 'products', 'prod-1'), { price: 1, updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(regularUserDb, 'products', 'prod-1')));
     });
-
-    await runCase('productImages: reject invalid imageBase64 formats on create and update', async () => {
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-http'),
-          validImagePayload({ imageBase64: 'https://example.com/image.jpg' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-svg'),
-          validImagePayload({ imageBase64: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-chars'),
-          validImagePayload({ imageBase64: 'data:image/jpeg;base64,!!!invalid!!!' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-empty'),
-          validImagePayload({ imageBase64: '' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-type'),
-          validImagePayload({ imageBase64: 12345 })
-        )
-      );
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: 'https://example.com/invalid.jpg',
-          updatedAt: serverTimestamp(),
-        })
-      );
+    await runCase('products', 'admin CRUD works with existing categoryId and rejects nonexistent categoryId', async () => {
+      const ref = doc(ownerDb, 'products', 'prod-temp');
+      await assertSucceeds(setDoc(ref, productPayload('prod-temp', 'cat-1')));
+      await assertSucceeds(updateDoc(ref, { price: 4.99, name: 'أرز محدث', updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(ref));
+      await assertFails(setDoc(doc(ownerDb, 'products', 'prod-nocat'), productPayload('prod-nocat', 'cat-missing')));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { categoryId: 'cat-missing', updatedAt: serverTimestamp() }));
     });
-
-    await runCase('productImages: reject oversized imageBase64 (> 300000 chars)', async () => {
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-too-big'),
-          validImagePayload({ imageBase64: OVERSIZED_BASE64 })
-        )
-      );
-    });
-
-    await runCase('productImages: reject invalid imageHash values on create and update', async () => {
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-hash-empty'),
-          validImagePayload({ imageHash: '' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-hash-nonhex'),
-          validImagePayload({ imageHash: 'not-a-hex-hash!' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-hash-type'),
-          validImagePayload({ imageHash: 999999 })
-        )
-      );
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageHash: 'invalid!',
-          updatedAt: serverTimestamp(),
-        })
-      );
-    });
-
-    await runCase('productImages: reject oversized imageHash (> 64 hex chars)', async () => {
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-hash-long'),
-          validImagePayload({ imageHash: 'a'.repeat(65) })
-        )
-      );
-    });
-
-    await runCase('productImages: reject client timestamp or wrong-type updatedAt on create', async () => {
-      const clientTime = Timestamp.fromDate(new Date('2025-01-01T00:00:00Z'));
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-bad-ts-create'),
-          validImagePayload({ updatedAt: clientTime })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-str-ts-create'),
-          validImagePayload({ updatedAt: '2026-01-01T00:00:00Z' })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'productImages', 'prod-num-ts-create'),
-          validImagePayload({ updatedAt: 1735689600 })
-        )
-      );
-    });
-
-    await runCase('productImages: reject client timestamp or wrong-type updatedAt on update', async () => {
-      const clientTime = Timestamp.fromDate(new Date('2025-01-01T00:00:00Z'));
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: clientTime,
-        })
-      );
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: '2026-01-01T00:00:00Z',
-        })
-      );
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: 1735689600,
-        })
-      );
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'productImages', 'prod-1'), {
-          imageBase64: VALID_BASE64_2,
-          imageHash: VALID_HASH_2,
-          updatedAt: null,
-        })
-      );
-    });
-
-    // ==================== /admins/{uid} PERMISSIONS ====================
-    await runCase('admins: unauthenticated visitor cannot get doc', async () => {
-      await assertFails(getDoc(doc(visitorDb, 'admins', 'admin-uid-2')));
-    });
-
-    await runCase('admins: unverified user cannot get own doc', async () => {
-      await assertFails(getDoc(doc(unverifiedUserDb, 'admins', 'unverified-uid')));
-    });
-
-    await runCase('admins: verified regular user can get own doc', async () => {
-      await assertSucceeds(getDoc(doc(regularUserDb, 'admins', 'user-1')));
-    });
-
-    await runCase('admins: verified regular user cannot get another user doc', async () => {
-      await assertFails(getDoc(doc(regularUserDb, 'admins', 'admin-uid-2')));
-    });
-
-    await runCase('admins: verified admin can get another admin doc', async () => {
-      await assertSucceeds(getDoc(doc(ownerAdminDb, 'admins', 'admin-uid-2')));
-    });
-
-    await runCase('admins: invalid doc ID denied on get', async () => {
-      await assertFails(getDoc(doc(ownerAdminDb, 'admins', 'bad!id')));
-    });
-
-    await runCase('admins: list is strictly denied for visitor, user, and admins', async () => {
-      await assertFails(getDocs(collection(visitorDb, 'admins')));
-      await assertFails(getDocs(collection(regularUserDb, 'admins')));
-      await assertFails(getDocs(collection(ownerAdminDb, 'admins')));
-      await assertFails(getDocs(collection(secondaryAdminDb, 'admins')));
-    });
-
-    await runCase('admins: unauthorized users cannot create doc', async () => {
-      await assertFails(setDoc(doc(visitorDb, 'admins', 'new-v'), validAdminPayload()));
-      await assertFails(setDoc(doc(regularUserDb, 'admins', 'user-1'), validAdminPayload()));
-      await assertFails(setDoc(doc(unverifiedOwnerDb, 'admins', 'new-u'), validAdminPayload()));
-    });
-
-    await runCase('admins: verified admin can create valid admin member', async () => {
-      await assertSucceeds(setDoc(doc(ownerAdminDb, 'admins', 'admin-new-1'), validAdminPayload()));
+    await runCase('products', 'test sellingMethod, fallbackKind, optional fields, and imageRef/imageHash', async () => {
+      const ref = doc(adminDb, 'products', 'prod-opt');
       await assertSucceeds(
         setDoc(
-          doc(secondaryAdminDb, 'admins', 'admin-new-2'),
-          validAdminPayload({ email: 'second@emranmall.example' })
+          ref,
+          productPayload('prod-opt', 'cat-1', {
+            sellingMethod: 'kg',
+            priceBaseGrams: 500,
+            sellingUnitCount: 2,
+            sellingUnitCountLabel: 'حزمتان',
+            fallbackKind: 'produce',
+            brand: 'عمران',
+            aliases: ['رز'],
+            relatedProductIds: ['prod-1'],
+            availableBranches: ['عمان'],
+            hideFromSearch: false,
+            needsDetails: false,
+          })
         )
       );
+      await assertFails(updateDoc(ref, { sellingMethod: 'invalid-method', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { fallbackKind: 'invalid-kind', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { priceBaseGrams: 1000, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { sellingUnitCount: 1, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { imageRef: 'bad!ref', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { imageHash: 'zzz-not-hex', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(ref, { imageUrl: 'data:image/svg+xml;base64,PHN2Zz4=', updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(ref));
+    });
+    await runCase('products', 'reject immutable id/createdAt, extra/missing fields, and out-of-range bounds', async () => {
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { id: 'prod-other', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { createdAt: '2027-01-01', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { price: -1, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { price: 1000001, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { oldPrice: -5, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { sortOrder: 100001, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { name: 'س'.repeat(201), updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { extraField: 'nope', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'products', 'prod-1'), { price: 3, updatedAt: CLIENT_PAST_TS }));
+      await assertFails(setDoc(doc(ownerDb, 'products', 'prod-miss'), { id: 'prod-miss', name: 'ناقص' }));
     });
 
-    await runCase('admins: reject invalid create payloads (extra/missing/role/email/createdAt)', async () => {
-      const clientTime = Timestamp.fromDate(new Date('2025-01-01T00:00:00Z'));
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'admins', 'admin-extra'),
-          validAdminPayload({ extraField: true })
-        )
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'admins', 'admin-miss-email'), {
-          role: 'admin',
-          createdAt: serverTimestamp(),
-        })
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'admins', 'admin-miss-role'), {
-          email: 'x@example.com',
-          createdAt: serverTimestamp(),
-        })
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'admins', 'admin-miss-ts'), {
-          email: 'x@example.com',
-          role: 'admin',
-        })
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'admins', 'admin-bad-role'),
-          validAdminPayload({ role: 'superadmin' })
-        )
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'admins', 'admin-bad-email-short'), validAdminPayload({ email: 'a@' }))
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'admins', 'admin-bad-email-long'),
-          validAdminPayload({ email: 'a'.repeat(250) + '@x.com' })
-        )
-      );
-      await assertFails(
-        setDoc(doc(ownerAdminDb, 'admins', 'admin-bad-email-type'), validAdminPayload({ email: 123 }))
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'admins', 'admin-bad-ts'),
-          validAdminPayload({ createdAt: clientTime })
-        )
-      );
-      await assertFails(
-        setDoc(
-          doc(ownerAdminDb, 'admins', 'admin-str-ts'),
-          validAdminPayload({ createdAt: '2026-01-01T00:00:00Z' })
-        )
-      );
+    // ==================== D. productImages ====================
+    await runCase('productImages', 'visitor can get single doc when open; invalid id denied', async () => {
+      await assertSucceeds(getDoc(doc(visitorDb, 'productImages', 'prod-1')));
+      await assertSucceeds(getDoc(doc(regularUserDb, 'productImages', 'prod-1')));
+      await assertFails(getDoc(doc(visitorDb, 'productImages', 'bad!id')));
+      await assertFails(getDoc(doc(ownerDb, 'productImages', 'bad!id')));
+    });
+    await runCase('productImages', 'list denied for non-admins and allowed for verified admins', async () => {
+      await assertFails(getDocs(collection(visitorDb, 'productImages')));
+      await assertFails(getDocs(collection(regularUserDb, 'productImages')));
+      await assertFails(getDocs(collection(unverifiedOwnerDb, 'productImages')));
+      await assertSucceeds(getDocs(collection(ownerDb, 'productImages')));
+      await assertSucceeds(getDocs(collection(adminDb, 'productImages')));
+    });
+    await runCase('productImages', 'unauthorized writes denied; admin CRUD allowed', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'productImages', 'img-v'), imagePayload()));
+      await assertFails(setDoc(doc(regularUserDb, 'productImages', 'img-u'), imagePayload()));
+      await assertFails(setDoc(doc(unverifiedOwnerDb, 'productImages', 'img-uo'), imagePayload()));
+      await assertFails(updateDoc(doc(regularUserDb, 'productImages', 'prod-1'), { imageBase64: VALID_BASE64_2, imageHash: VALID_HASH_2, updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(visitorDb, 'productImages', 'prod-1')));
+      await assertFails(deleteDoc(doc(regularUserDb, 'productImages', 'prod-1')));
+
+      const ref = doc(ownerDb, 'productImages', 'img-crud');
+      await assertSucceeds(setDoc(ref, imagePayload()));
+      await assertSucceeds(updateDoc(ref, { imageBase64: VALID_BASE64_2, imageHash: VALID_HASH_2, updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(ref));
+    });
+    await runCase('productImages', 'reject invalid/oversized imageBase64, invalid imageHash, extra/missing fields', async () => {
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-http'), imagePayload({ imageBase64: 'https://example.com/a.jpg' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-svg'), imagePayload({ imageBase64: 'data:image/svg+xml;base64,PHN2Zz4=' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-xml'), imagePayload({ imageBase64: '<svg></svg>' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-empty'), imagePayload({ imageBase64: '' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-badb64'), imagePayload({ imageBase64: 'data:image/jpeg;base64,***' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-big'), imagePayload({ imageBase64: OVERSIZED_BASE64 })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-h-empty'), imagePayload({ imageHash: '' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-h-bad'), imagePayload({ imageHash: 'not-hex!' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-h-num'), imagePayload({ imageHash: 123 })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-h-long'), imagePayload({ imageHash: 'a'.repeat(65) })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-extra'), imagePayload({ extra: true })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-miss'), { imageHash: VALID_HASH, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'productImages', 'prod-1'), { extra: true, updatedAt: serverTimestamp() }));
+    });
+    await runCase('productImages', 'reject invalid updatedAt types on create and update', async () => {
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-ts1'), imagePayload({ updatedAt: CLIENT_PAST_TS })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-ts2'), imagePayload({ updatedAt: '2026-01-01' })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-ts3'), imagePayload({ updatedAt: 1735689600 })));
+      await assertFails(setDoc(doc(ownerDb, 'productImages', 'img-ts4'), imagePayload({ updatedAt: null })));
+      await assertFails(updateDoc(doc(ownerDb, 'productImages', 'prod-1'), { imageBase64: VALID_BASE64_2, updatedAt: CLIENT_PAST_TS }));
+      await assertFails(updateDoc(doc(ownerDb, 'productImages', 'prod-1'), { imageBase64: VALID_BASE64_2, updatedAt: '2026-01-01' }));
+      await assertFails(updateDoc(doc(ownerDb, 'productImages', 'prod-1'), { imageBase64: VALID_BASE64_2, updatedAt: 1735689600 }));
+      await assertFails(updateDoc(doc(ownerDb, 'productImages', 'prod-1'), { imageBase64: VALID_BASE64_2, updatedAt: null }));
     });
 
-    await runCase('admins: update is strictly denied for everyone including admins', async () => {
-      await assertFails(
-        updateDoc(doc(ownerAdminDb, 'admins', 'admin-uid-2'), {
-          email: 'changed@emranmall.example',
+    // ==================== E. flyers ====================
+    await runCase('flyers', 'visitor can get and list when store is open; non-admin writes denied', async () => {
+      await assertSucceeds(getDoc(doc(visitorDb, 'flyers', 'flyer-1')));
+      await assertSucceeds(getDocs(collection(visitorDb, 'flyers')));
+      await assertFails(setDoc(doc(visitorDb, 'flyers', 'flyer-v'), flyerPayload('flyer-v')));
+      await assertFails(setDoc(doc(regularUserDb, 'flyers', 'flyer-u'), flyerPayload('flyer-u')));
+      await assertFails(updateDoc(doc(regularUserDb, 'flyers', 'flyer-1'), { title: 'معدل', updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(regularUserDb, 'flyers', 'flyer-1')));
+    });
+    await runCase('flyers', 'admin CRUD works; reject empty imageUrl, id mutation, extra/missing/invalid fields', async () => {
+      const ref = doc(ownerDb, 'flyers', 'flyer-temp');
+      await assertSucceeds(setDoc(ref, flyerPayload('flyer-temp')));
+      await assertSucceeds(updateDoc(ref, { title: 'عنوان جديد', sortOrder: 200, updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(ref));
+
+      await assertFails(setDoc(doc(ownerDb, 'flyers', 'flyer-empty-img'), flyerPayload('flyer-empty-img', { imageUrl: '' })));
+      await assertFails(setDoc(doc(ownerDb, 'flyers', 'flyer-bad-cat'), flyerPayload('flyer-bad-cat', { categoryId: 'bad!cat' })));
+      await assertFails(setDoc(doc(ownerDb, 'flyers', 'flyer-miss'), { id: 'flyer-miss', title: 'ناقص' }));
+      await assertFails(setDoc(doc(ownerDb, 'flyers', 'flyer-extra'), flyerPayload('flyer-extra', { extra: 1 })));
+      await assertFails(updateDoc(doc(ownerDb, 'flyers', 'flyer-1'), { id: 'flyer-other', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'flyers', 'flyer-1'), { sortOrder: 10001, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'flyers', 'flyer-1'), { title: '', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'flyers', 'flyer-1'), { subtitle: 'أ'.repeat(301), updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'flyers', 'flyer-1'), { title: 'عنوان', updatedAt: CLIENT_PAST_TS }));
+    });
+
+    // ==================== F. admins ====================
+    await runCase('admins', 'get permissions for visitor, unverified, regular user, and admin', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'admins', SECONDARY_ADMIN_UID)));
+      await assertFails(getDoc(doc(unverifiedUserDb, 'admins', 'unverified-uid')));
+      await assertSucceeds(getDoc(doc(regularUserDb, 'admins', 'user-1')));
+      await assertFails(getDoc(doc(regularUserDb, 'admins', SECONDARY_ADMIN_UID)));
+      await assertSucceeds(getDoc(doc(ownerDb, 'admins', SECONDARY_ADMIN_UID)));
+      await assertFails(getDoc(doc(ownerDb, 'admins', 'bad!id')));
+    });
+    await runCase('admins', 'list strictly denied for everyone including owner and admins', async () => {
+      await assertFails(getDocs(collection(visitorDb, 'admins')));
+      await assertFails(getDocs(collection(regularUserDb, 'admins')));
+      await assertFails(getDocs(collection(ownerDb, 'admins')));
+      await assertFails(getDocs(collection(adminDb, 'admins')));
+    });
+    await runCase('admins', 'create/delete restricted to admins; update denied for everyone', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'admins', 'a-v'), adminPayload()));
+      await assertFails(setDoc(doc(regularUserDb, 'admins', 'user-1'), adminPayload()));
+      await assertFails(setDoc(doc(unverifiedOwnerDb, 'admins', 'a-uo'), adminPayload()));
+
+      await assertSucceeds(setDoc(doc(ownerDb, 'admins', 'admin-new-1'), adminPayload()));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-extra'), adminPayload({ extra: true })));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-miss'), { email: 'x@example.com', role: 'admin' }));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-role'), adminPayload({ role: 'superadmin' })));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-email-short'), adminPayload({ email: 'a@' })));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-email-num'), adminPayload({ email: 123 })));
+      await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-ts'), adminPayload({ createdAt: CLIENT_PAST_TS })));
+
+      await assertFails(updateDoc(doc(ownerDb, 'admins', SECONDARY_ADMIN_UID), { email: 'x@emranmall.example' }));
+      await assertFails(updateDoc(doc(adminDb, 'admins', SECONDARY_ADMIN_UID), { role: 'admin' }));
+      await assertFails(deleteDoc(doc(regularUserDb, 'admins', 'admin-new-1')));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'admins', 'admin-new-1')));
+    });
+
+    // ==================== G. dailyVisits ====================
+    await runCase('dailyVisits', 'read restricted to admins; delete denied for everyone', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'dailyVisits', DATE_KEY)));
+      await assertFails(getDocs(collection(regularUserDb, 'dailyVisits')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'dailyVisits', DATE_KEY)));
+      await assertSucceeds(getDocs(collection(adminDb, 'dailyVisits')));
+      await assertFails(deleteDoc(doc(ownerDb, 'dailyVisits', DATE_KEY)));
+    });
+    await runCase('dailyVisits', 'visitor can create count=1 and increment by +1 only', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', 'bad-date'), dailyVisitCreatePayload('bad-date')));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { count: 2 })));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { date: '2026-01-01' })));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { updatedAt: CLIENT_PAST_TS })));
+      await assertSucceeds(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2)));
+      await assertSucceeds(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 6, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 8, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 5, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { date: '2026-01-01', count: 7, updatedAt: serverTimestamp() }));
+    });
+
+    // ==================== H. searchStats ====================
+    await runCase('searchStats', 'read/delete restricted to admins', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'searchStats', DATE_KEY)));
+      await assertFails(getDocs(collection(regularUserDb, 'searchStats')));
+      await assertFails(deleteDoc(doc(regularUserDb, 'searchStats', DATE_KEY)));
+      await assertSucceeds(getDoc(doc(ownerDb, 'searchStats', DATE_KEY)));
+      await assertSucceeds(getDocs(collection(adminDb, 'searchStats')));
+    });
+    await runCase('searchStats', 'create sum==1 and update single +1 increment only', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { voiceCount: 1 })));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { textCount: 2 })));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { updatedAt: CLIENT_PAST_TS })));
+      await assertSucceeds(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2)));
+      await assertSucceeds(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { voiceCount: 2, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 4, voiceCount: 3, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 2, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { date: '2026-01-01', textCount: 4, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 100000001, updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'searchStats', DATE_KEY_2)));
+    });
+
+    // ==================== I. searchQueries ====================
+    await runCase('searchQueries', 'read/delete restricted to admins', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'searchQueries', 'q-1')));
+      await assertFails(getDocs(collection(regularUserDb, 'searchQueries')));
+      await assertFails(deleteDoc(doc(regularUserDb, 'searchQueries', 'q-1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'searchQueries', 'q-1')));
+      await assertSucceeds(getDocs(collection(adminDb, 'searchQueries')));
+    });
+    await runCase('searchQueries', 'validate channels, query sanitization, immutable id/query, and +1 count', async () => {
+      await assertSucceeds(setDoc(doc(visitorDb, 'searchQueries', 'q-new'), searchQueryCreatePayload('q-new', { lastChannel: 'assistant', zeroResultCount: 1 })));
+      await assertFails(setDoc(doc(visitorDb, 'searchQueries', 'q-bad-ch'), searchQueryCreatePayload('q-bad-ch', { lastChannel: 'sms' })));
+      await assertFails(setDoc(doc(visitorDb, 'searchQueries', 'q-xss'), searchQueryCreatePayload('q-xss', { query: '<script>' })));
+      await assertFails(setDoc(doc(visitorDb, 'searchQueries', 'q-empty'), searchQueryCreatePayload('q-empty', { query: '' })));
+      await assertFails(setDoc(doc(visitorDb, 'searchQueries', 'q-long'), searchQueryCreatePayload('q-long', { query: 'س'.repeat(81) })));
+      await assertFails(setDoc(doc(visitorDb, 'searchQueries', 'q-cnt'), searchQueryCreatePayload('q-cnt', { count: 2 })));
+      await assertSucceeds(updateDoc(doc(visitorDb, 'searchQueries', 'q-1'), { count: 3, zeroResultCount: 1, lastChannel: 'voice', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchQueries', 'q-1'), { count: 5, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchQueries', 'q-1'), { query: 'معدل', count: 4, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchQueries', 'q-1'), { id: 'q-other', count: 4, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'searchQueries', 'q-1'), { lastChannel: 'invalid', count: 4, updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'searchQueries', 'q-new')));
+    });
+
+    // ==================== J. productSearches ====================
+    await runCase('productSearches', 'read/delete restricted to admins', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'productSearches', 'prod-1')));
+      await assertFails(getDocs(collection(regularUserDb, 'productSearches')));
+      await assertFails(deleteDoc(doc(regularUserDb, 'productSearches', 'prod-1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'productSearches', 'prod-1')));
+      await assertSucceeds(getDocs(collection(adminDb, 'productSearches')));
+    });
+    await runCase('productSearches', 'validate create count=1, immutable productId, and +1 increment', async () => {
+      await assertSucceeds(setDoc(doc(visitorDb, 'productSearches', 'prod-2'), productSearchCreatePayload('prod-2')));
+      await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-3'), productSearchCreatePayload('prod-3', { count: 2 })));
+      await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-4'), productSearchCreatePayload('wrong-id')));
+      await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-5'), productSearchCreatePayload('prod-5', { extra: true })));
+      await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-6'), { productId: 'prod-6', count: 1, updatedAt: serverTimestamp() }));
+      await assertSucceeds(updateDoc(doc(visitorDb, 'productSearches', 'prod-1'), { name: 'أرز بسمتي ممتاز', count: 4, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'productSearches', 'prod-1'), { count: 6, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(visitorDb, 'productSearches', 'prod-1'), { productId: 'other', count: 5, updatedAt: serverTimestamp() }));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'productSearches', 'prod-2')));
+    });
+
+    // ==================== K. securityLogs ====================
+    await runCase('securityLogs', 'read restricted to admins; update and delete denied for everyone', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'securityLogs', 'log-1')));
+      await assertFails(getDocs(collection(regularUserDb, 'securityLogs')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'securityLogs', 'log-1')));
+      await assertSucceeds(getDocs(collection(adminDb, 'securityLogs')));
+      await assertFails(updateDoc(doc(ownerDb, 'securityLogs', 'log-1'), { details: 'تعديل' }));
+      await assertFails(deleteDoc(doc(ownerDb, 'securityLogs', 'log-1')));
+    });
+    await runCase('securityLogs', 'create restricted to verified admins with matching actorEmail and strict schema', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'securityLogs', 'log-v'), securityLogPayload('log-v', OWNER_EMAIL)));
+      await assertFails(setDoc(doc(regularUserDb, 'securityLogs', 'log-u'), securityLogPayload('log-u', 'visitor@example.com')));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-spoof'), securityLogPayload('log-spoof', 'other@example.com')));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-cat'), securityLogPayload('log-cat', OWNER_EMAIL, { category: 'unknown' })));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-sev'), securityLogPayload('log-sev', OWNER_EMAIL, { severity: 'fatal' })));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-extra'), securityLogPayload('log-extra', OWNER_EMAIL, { extra: true })));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-ts'), securityLogPayload('log-ts', OWNER_EMAIL, { createdAt: CLIENT_PAST_TS })));
+      await assertFails(setDoc(doc(ownerDb, 'securityLogs', 'log-miss'), { id: 'log-miss', actorEmail: OWNER_EMAIL }));
+      await assertSucceeds(setDoc(doc(adminDb, 'securityLogs', 'log-ok'), securityLogPayload('log-ok', SECONDARY_ADMIN_EMAIL)));
+    });
+
+    // ==================== L. adminVault ====================
+    await runCase('adminVault', 'strictly owner-only get/create/update; list and delete denied for everyone', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'adminVault', 'config')));
+      await assertFails(getDoc(doc(regularUserDb, 'adminVault', 'config')));
+      await assertFails(getDoc(doc(adminDb, 'adminVault', 'config')));
+      await assertFails(getDoc(doc(unverifiedOwnerDb, 'adminVault', 'config')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'adminVault', 'config')));
+      await assertFails(getDocs(collection(ownerDb, 'adminVault')));
+      await assertFails(deleteDoc(doc(ownerDb, 'adminVault', 'config')));
+      await assertFails(setDoc(doc(adminDb, 'adminVault', 'config'), adminVaultPayload()));
+      await assertFails(updateDoc(doc(adminDb, 'adminVault', 'config'), { twoFactorEnabled: true, updatedAt: serverTimestamp() }));
+    });
+    await runCase('adminVault', 'validate schema fields on create/update for owner', async () => {
+      await assertSucceeds(
+        updateDoc(doc(ownerDb, 'adminVault', 'config'), {
+          twoFactorEnabled: true,
+          twoFactorSecretEnc: 'encrypted-secret',
+          keyMode: 'vault',
+          vaultKeyHex: VALID_VAULT_KEY,
+          updatedAtIso: '2026-12-25T10:00:00.000Z',
+          updatedAt: serverTimestamp(),
         })
       );
-      await assertFails(
-        updateDoc(doc(secondaryAdminDb, 'admins', 'admin-uid-2'), {
-          role: 'admin',
-        })
-      );
-      await assertFails(
-        updateDoc(doc(regularUserDb, 'admins', 'admin-uid-2'), {
-          role: 'admin',
-        })
-      );
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { version: 2, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { passwordHash: 'plain-pass', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { keyMode: 'invalid', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { vaultKeyHex: 'short', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { extra: 1, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { updatedAtIso: 'bad', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(ownerDb, 'adminVault', 'config'), { twoFactorEnabled: false, updatedAt: CLIENT_PAST_TS }));
     });
 
-    await runCase('admins: unauthorized users cannot delete doc', async () => {
-      await assertFails(deleteDoc(doc(visitorDb, 'admins', 'admin-uid-2')));
-      await assertFails(deleteDoc(doc(regularUserDb, 'admins', 'admin-uid-2')));
-      await assertFails(deleteDoc(doc(unverifiedOwnerDb, 'admins', 'admin-uid-2')));
+    // ==================== GENERAL CROSS-CUTTING SECURITY ====================
+    await runCase('general', 'default-deny on unknown collections and documents', async () => {
+      await assertFails(getDoc(doc(visitorDb, 'unknown', 'doc-1')));
+      await assertFails(getDoc(doc(ownerDb, 'unknown', 'doc-1')));
+      await assertFails(getDocs(collection(ownerDb, 'unknown')));
+      await assertFails(setDoc(doc(ownerDb, 'unknown', 'doc-1'), { x: 1 }));
     });
-
-    await runCase('admins: verified admin can delete admin member', async () => {
-      await assertSucceeds(deleteDoc(doc(ownerAdminDb, 'admins', 'admin-new-1')));
-    });
-
-    // ==================== CLOSED STORE READ RESTRICTION ====================
-    await testEnv.clearFirestore();
-    await seedStoreState(testEnv, {
-      isStoreClosed: true,
-      seedImageId: 'prod-1',
-    });
-
-    await runCase('productImages: visitor cannot get doc when store is closed, admin still can', async () => {
+    await runCase('general', 'closed store blocks visitor reads on categories, products, productImages, and flyers while admin keeps access', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'settings', 'store'), { isStoreClosed: true });
+      });
+      await assertFails(getDoc(doc(visitorDb, 'categories', 'cat-1')));
+      await assertFails(getDocs(collection(visitorDb, 'categories')));
+      await assertFails(getDoc(doc(visitorDb, 'products', 'prod-1')));
+      await assertFails(getDocs(collection(visitorDb, 'products')));
       await assertFails(getDoc(doc(visitorDb, 'productImages', 'prod-1')));
-      await assertSucceeds(getDoc(doc(ownerAdminDb, 'productImages', 'prod-1')));
+      await assertFails(getDoc(doc(visitorDb, 'flyers', 'flyer-1')));
+      await assertFails(getDocs(collection(visitorDb, 'flyers')));
+
+      await assertSucceeds(getDoc(doc(ownerDb, 'categories', 'cat-1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'products', 'prod-1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'productImages', 'prod-1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'flyers', 'flyer-1')));
     });
 
-    console.log(`RULES_SUMMARY: TOTAL=${passed + failed} PASSED=${passed} FAILED=${failed}`);
+    console.log('RULES_SUMMARY:');
+    console.log(`TOTAL=${passed + failed}`);
+    console.log(`PASSED=${passed}`);
+    console.log(`FAILED=${failed}`);
+    console.log('NOT_EXECUTED=0');
     if (failed > 0) {
       console.error('FAILED_CASES:', failures);
       process.exitCode = 1;
