@@ -1,8 +1,11 @@
+import { useEffect, useState } from 'react';
+
 export const DEFAULT_OFFER_START_AT = '2026-12-19T08:00';
 export const DEFAULT_OFFER_END_AT = '2026-12-20T23:59';
 
 const JORDAN_UTC_OFFSET = '+03:00';
 const JORDAN_OFFSET_MS = 3 * 60 * 60 * 1000;
+const DATE_ONLY_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
 const DATETIME_LOCAL_RE =
   /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})(?::([0-9]{2}))?$/;
 
@@ -30,6 +33,54 @@ export interface OfferCountdownSnapshot {
   isUrgent: boolean;
 }
 
+// Shared 1-second clock across Hero and all Product cards so timers tick in sync with a single interval
+const secondListeners = new Set<(nowMs: number) => void>();
+let sharedIntervalId: number | null = null;
+let lastSharedNowMs = Date.now();
+
+function notifySecondListeners() {
+  lastSharedNowMs = Date.now();
+  secondListeners.forEach((cb) => cb(lastSharedNowMs));
+}
+
+function handleVisibilitySync() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    notifySecondListeners();
+  }
+}
+
+export function useSharedSecondTick(enabled = true): number {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!enabled || typeof window === 'undefined') return;
+
+    const listener = (tickMs: number) => {
+      setNowMs(tickMs);
+    };
+    secondListeners.add(listener);
+    setNowMs(Date.now());
+
+    if (sharedIntervalId === null) {
+      sharedIntervalId = window.setInterval(notifySecondListeners, 1000);
+      window.addEventListener('focus', handleVisibilitySync);
+      document.addEventListener('visibilitychange', handleVisibilitySync);
+    }
+
+    return () => {
+      secondListeners.delete(listener);
+      if (secondListeners.size === 0 && sharedIntervalId !== null) {
+        window.clearInterval(sharedIntervalId);
+        sharedIntervalId = null;
+        window.removeEventListener('focus', handleVisibilitySync);
+        document.removeEventListener('visibilitychange', handleVisibilitySync);
+      }
+    };
+  }, [enabled]);
+
+  return nowMs;
+}
+
 export function normalizeOfferDateTime(value?: string): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -39,6 +90,57 @@ export function normalizeOfferDateTime(value?: string): string {
   const parsed = parseOfferDateTimeMs(`${year}-${month}-${day}T${hour}:${minute}`);
   if (parsed === null) return '';
   return `${year}-${month}-${day}T${hour}:${minute}`;
+}
+
+/**
+ * Resolves either `YYYY-MM-DD` (legacy date-only) or `YYYY-MM-DDTHH:mm` into a normalized
+ * datetime string in Jordan time (UTC+3).
+ * - For `start`: date-only becomes `YYYY-MM-DDT00:00:00`
+ * - For `end`: date-only becomes `YYYY-MM-DDT23:59:59`
+ */
+export function resolveProductOfferBoundary(
+  value?: string,
+  boundary: 'start' | 'end' = 'end'
+): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const dateMatch = DATE_ONLY_RE.exec(trimmed);
+  if (dateMatch) {
+    const [, year, month, day] = dateMatch;
+    const candidate = `${year}-${month}-${day}T${boundary === 'start' ? '00:00:00' : '23:59:59'}`;
+    return parseOfferDateTimeMs(candidate) !== null ? candidate : '';
+  }
+
+  return normalizeOfferDateTime(trimmed);
+}
+
+/**
+ * Converts a stored `offerStartDate` / `offerEndDate` (`YYYY-MM-DD` or `YYYY-MM-DDTHH:mm`)
+ * into a value compatible with `<input type="datetime-local" />`.
+ */
+export function toDateTimeLocalInputValue(
+  value?: string,
+  boundary: 'start' | 'end' = 'end'
+): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const dateMatch = DATE_ONLY_RE.exec(trimmed);
+  if (dateMatch) {
+    const [, year, month, day] = dateMatch;
+    const candidate = `${year}-${month}-${day}T${boundary === 'start' ? '00:00' : '23:59'}`;
+    return parseOfferDateTimeMs(candidate) !== null ? candidate : '';
+  }
+
+  return normalizeOfferDateTime(trimmed);
+}
+
+export function hasExplicitOfferTime(value?: string): boolean {
+  if (typeof value !== 'string') return false;
+  return DATETIME_LOCAL_RE.test(value.trim());
 }
 
 export function parseOfferDateTimeMs(value?: string): number | null {
@@ -146,6 +248,16 @@ export function getOfferCountdownSnapshot(
   };
 }
 
+export function getProductOfferCountdownSnapshot(
+  offerStartDate?: string,
+  offerEndDate?: string,
+  nowMs: number = Date.now()
+): OfferCountdownSnapshot {
+  const resolvedStart = resolveProductOfferBoundary(offerStartDate, 'start');
+  const resolvedEnd = resolveProductOfferBoundary(offerEndDate, 'end');
+  return getOfferCountdownSnapshot(resolvedStart, resolvedEnd, nowMs);
+}
+
 export function padTimerUnit(value: number): string {
   return String(Math.max(0, Math.floor(value))).padStart(2, '0');
 }
@@ -169,6 +281,18 @@ function formatArabicDateTimePart(value: string): string | null {
   const timeText = `${hour12}:${String(minute).padStart(2, '0')} ${period}`;
 
   return `${day}/${month} يوم ${weekday} (${timeText})`;
+}
+
+export function formatOfferTimeOnlyArabic(value?: string): string {
+  const normalized = normalizeOfferDateTime(value);
+  if (!normalized) return '';
+  const match = DATETIME_LOCAL_RE.exec(normalized);
+  if (!match) return '';
+  const hour24 = Number(match[4]);
+  const minute = Number(match[5]);
+  const period = hour24 >= 12 ? 'مساءً' : 'صباحاً';
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${hour12}:${String(minute).padStart(2, '0')} ${period}`;
 }
 
 export function formatOfferWindowArabic(startAt?: string, endAt?: string): string {

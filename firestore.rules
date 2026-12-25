@@ -31,9 +31,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isOwnerEmail() {
+      return 'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'ramadanmansor17@gmail.com';
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'ramadanmansor17@gmail.com' ||
+        isOwnerEmail() ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -41,10 +47,6 @@ service cloud.firestore {
     function isStoreOpen() {
       return !exists(/databases/$(database)/documents/settings/store) ||
         get(/databases/$(database)/documents/settings/store).data.isStoreClosed != true;
-    }
-
-    function isAllowedCategoryWhenClosed(catId) {
-      return catId in ['cat-special', 'cat-produce'];
     }
 
     function isOptionalString(data, key, maxLen) {
@@ -75,6 +77,21 @@ service cloud.firestore {
       );
     }
 
+    function isSafeImageUrl(url, allowEmpty) {
+      return url is string &&
+        url.size() <= 300000 &&
+        (
+          (allowEmpty && url.size() == 0) ||
+          url.matches('^(/assets/[a-zA-Z0-9_./-]+|https?://[^\\s<>"\']+|data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+)$')
+        );
+    }
+
+    function isSafePublicUrl(url) {
+      return url is string &&
+        url.size() <= 500 &&
+        (url.size() == 0 || url.matches('^https?://[^\\s<>"\']+$'));
+    }
+
     // ==================== VALIDATION BLUEPRINTS ====================
     function isValidStoreSettings(data) {
       return data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
@@ -83,7 +100,7 @@ service cloud.firestore {
         data.phone is string && data.phone.size() <= 40 &&
         data.address is string && data.address.size() <= 300 &&
         data.openingHours is string && data.openingHours.size() <= 200 &&
-        data.publicUrl is string && data.publicUrl.size() <= 500 &&
+        isSafePublicUrl(data.publicUrl) &&
         data.isStoreClosed is bool &&
         data.closedMessage is string && data.closedMessage.size() >= 1 && data.closedMessage.size() <= 300 &&
         isOptionalStringList(data, 'branches', 20) &&
@@ -91,6 +108,7 @@ service cloud.firestore {
         isOptionalDateTimeString(data, 'offerStartAt') &&
         isOptionalDateTimeString(data, 'offerEndAt') &&
         isOptionalBool(data, 'showOfferCountdown') &&
+        isOptionalBool(data, 'isFlyersHidden') &&
         data.updatedAt is timestamp &&
         data.updatedAt == request.time;
     }
@@ -98,6 +116,7 @@ service cloud.firestore {
     function isValidCategory(data, docId) {
       return data.id is string && data.id == docId && isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isOptionalBool(data, 'isHidden') &&
         data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
         data.createdAt is string && data.createdAt.size() <= 60 &&
         data.updatedAt is timestamp &&
@@ -157,9 +176,35 @@ service cloud.firestore {
       );
     }
 
+    function isOptionalImageRef(data) {
+      return !('imageRef' in data) || (data.imageRef is string && isValidId(data.imageRef));
+    }
+
+    function isOptionalImageHash(data) {
+      return !('imageHash' in data) || (
+        data.imageHash is string &&
+        data.imageHash.size() >= 1 &&
+        data.imageHash.size() <= 64 &&
+        data.imageHash.matches('^[a-fA-F0-9]+$')
+      );
+    }
+
+    function isValidProductImage(data, docId) {
+      return data.id is string && data.id == docId && isValidId(data.id) &&
+        isSafeImageUrl(data.imageUrl, false) &&
+        data.imageHash is string &&
+        data.imageHash.size() >= 1 &&
+        data.imageHash.size() <= 64 &&
+        data.imageHash.matches('^[a-fA-F0-9]+$') &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     function isValidProduct(data, docId) {
       return data.id is string && data.id == docId && isValidId(data.id) &&
-        data.imageUrl is string && data.imageUrl.size() <= 300000 &&
+        isSafeImageUrl(data.imageUrl, true) &&
+        isOptionalImageRef(data) &&
+        isOptionalImageHash(data) &&
         isValidFallbackKind(data) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
         data.price is number && data.price >= 0 && data.price <= 1000000 &&
@@ -194,7 +239,7 @@ service cloud.firestore {
 
     function isValidFlyer(data, docId) {
       return data.id is string && data.id == docId && isValidId(data.id) &&
-        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 300000 &&
+        isSafeImageUrl(data.imageUrl, false) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
         data.subtitle is string && data.subtitle.size() <= 300 &&
         (!('categoryId' in data) || (data.categoryId is string && isValidId(data.categoryId))) &&
@@ -226,7 +271,8 @@ service cloud.firestore {
         incoming().keys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
           'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
-          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
+          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown',
+          'isFlyersHidden', 'updatedAt'
         ]) &&
         isValidStoreSettings(incoming()) &&
         isAdmin();
@@ -238,7 +284,8 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'storeName', 'storeSubtitle', 'currency', 'phone', 'address',
           'openingHours', 'publicUrl', 'isStoreClosed', 'closedMessage', 'branches',
-          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown', 'updatedAt'
+          'savedCountLabels', 'offerStartAt', 'offerEndAt', 'showOfferCountdown',
+          'isFlyersHidden', 'updatedAt'
         ]) &&
         isAdmin();
 
@@ -247,13 +294,13 @@ service cloud.firestore {
 
     // ==================== /categories/{categoryId} ====================
     match /categories/{categoryId} {
-      allow get: if isValidId(categoryId) && (isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(categoryId));
-      allow list: if isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.id);
+      allow get: if isValidId(categoryId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
 
       allow create: if isVerifiedUser() &&
         isValidId(categoryId) &&
         incoming().keys().hasAll(['id', 'name', 'sortOrder', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['id', 'name', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'name', 'isHidden', 'sortOrder', 'createdAt', 'updatedAt']) &&
         isValidCategory(incoming(), categoryId) &&
         isAdmin();
 
@@ -261,8 +308,8 @@ service cloud.firestore {
         isValidId(categoryId) &&
         isValidCategory(incoming(), categoryId) &&
         incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sortOrder', 'updatedAt']) &&
+        (!('createdAt' in existing()) || !(existing().createdAt is string) || incoming().createdAt == existing().createdAt) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'isHidden', 'sortOrder', 'updatedAt']) &&
         isAdmin();
 
       allow delete: if isVerifiedUser() && isValidId(categoryId) && isAdmin();
@@ -270,8 +317,8 @@ service cloud.firestore {
 
     // ==================== /products/{productId} ====================
     match /products/{productId} {
-      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.categoryId));
-      allow list: if isAdmin() || isStoreOpen() || isAllowedCategoryWhenClosed(resource.data.categoryId);
+      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
 
       allow create: if isVerifiedUser() &&
         isValidId(productId) &&
@@ -280,7 +327,7 @@ service cloud.firestore {
           'isActive', 'isSpecialOffer', 'isNew', 'sortOrder', 'createdAt', 'updatedAt'
         ]) &&
         incoming().keys().hasOnly([
-          'id', 'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
+          'id', 'imageUrl', 'imageRef', 'imageHash', 'fallbackKind', 'name', 'price', 'oldPrice',
           'categoryId', 'sellingMethod', 'customSellingUnit', 'hideSellingMethodFromCustomer',
           'priceBaseGrams', 'sellingUnitCount', 'sellingUnitCountLabel', 'unit', 'description', 'origin', 'weight',
           'offerStartDate', 'offerEndDate', 'availableBranches',
@@ -296,9 +343,9 @@ service cloud.firestore {
         isValidId(productId) &&
         isValidProduct(incoming(), productId) &&
         incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || !(existing().createdAt is string) || incoming().createdAt == existing().createdAt) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'imageUrl', 'fallbackKind', 'name', 'price', 'oldPrice',
+          'imageUrl', 'imageRef', 'imageHash', 'fallbackKind', 'name', 'price', 'oldPrice',
           'categoryId', 'sellingMethod', 'customSellingUnit', 'hideSellingMethodFromCustomer',
           'priceBaseGrams', 'sellingUnitCount', 'sellingUnitCountLabel', 'unit', 'description', 'origin', 'weight',
           'offerStartDate', 'offerEndDate', 'availableBranches',
@@ -308,6 +355,31 @@ service cloud.firestore {
         ]) &&
         isAdmin() &&
         existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
+    }
+
+    // ==================== /productImages/{productId} ====================
+    // Separated Base64 image payloads so editing price/name/category/sortOrder on /products
+    // never rewrites large image bytes. Read-only for public visitors when store is open;
+    // create/update/delete strictly restricted to verified admins.
+    match /productImages/{productId} {
+      allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
+      allow list: if isAdmin() || isStoreOpen();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(productId) &&
+        incoming().keys().hasAll(['id', 'imageUrl', 'imageHash', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'imageUrl', 'imageHash', 'updatedAt']) &&
+        isValidProductImage(incoming(), productId) &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidProductImage(incoming(), productId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['imageUrl', 'imageHash', 'updatedAt']) &&
+        isAdmin();
 
       allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
     }
@@ -440,6 +512,7 @@ service cloud.firestore {
         incoming().keys().hasOnly(['id', 'query', 'count', 'zeroResultCount', 'lastChannel', 'updatedAt']) &&
         incoming().id == queryId &&
         incoming().query is string && incoming().query.size() >= 1 && incoming().query.size() <= 80 &&
+        !incoming().query.matches('.*[<>].*') &&
         incoming().count is int && incoming().count == 1 &&
         incoming().zeroResultCount is int && (incoming().zeroResultCount == 0 || incoming().zeroResultCount == 1) &&
         isValidSearchChannel(incoming().lastChannel) &&
@@ -483,6 +556,89 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isAdmin();
+    }
+
+    // ==================== /securityLogs/{logId} ====================
+    match /securityLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(logId) &&
+        isAdmin() &&
+        incoming().keys().hasAll(['id', 'category', 'action', 'severity', 'actorEmail', 'details', 'createdAt']) &&
+        incoming().keys().hasOnly(['id', 'category', 'action', 'severity', 'actorEmail', 'targetId', 'details', 'createdAt']) &&
+        incoming().id == logId &&
+        incoming().category in ['auth', 'admin_action', 'backup', 'upload_guard', 'security'] &&
+        incoming().action is string && incoming().action.size() >= 1 && incoming().action.size() <= 80 &&
+        incoming().severity in ['info', 'warning', 'critical'] &&
+        incoming().actorEmail is string &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        incoming().actorEmail.lower() == request.auth.token.email.lower() &&
+        (!('targetId' in incoming()) || isValidId(incoming().targetId)) &&
+        incoming().details is string && incoming().details.size() >= 1 && incoming().details.size() <= 500 &&
+        incoming().createdAt is timestamp &&
+        incoming().createdAt == request.time;
+
+      // Immutable append-only audit trail
+      allow update, delete: if false;
+    }
+
+    // ==================== /adminVault/{docId} ====================
+    function isOwnerAdmin() {
+      return isVerifiedUser() && isOwnerEmail();
+    }
+
+    function isValidRecoveryHashList(list) {
+      return list is list &&
+        list.size() <= 12 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() <= 300 && list[0].matches('^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$')));
+    }
+
+    function isValidAdminVaultConfig(data) {
+      return data.version is int && data.version == 1 &&
+        data.passwordHash is string &&
+        data.passwordHash.size() >= 20 &&
+        data.passwordHash.size() <= 300 &&
+        data.passwordHash.matches('^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$') &&
+        data.twoFactorEnabled is bool &&
+        (!('twoFactorSecretEnc' in data) || (data.twoFactorSecretEnc is string && data.twoFactorSecretEnc.size() <= 1024)) &&
+        isValidRecoveryHashList(data.recoveryCodeHashes) &&
+        data.keyMode in ['env', 'vault'] &&
+        (!('vaultKeyHex' in data) || (data.vaultKeyHex is string && data.vaultKeyHex.matches('^[0-9a-fA-F]{64}$'))) &&
+        data.updatedAtIso is string && data.updatedAtIso.size() >= 10 && data.updatedAtIso.size() <= 64 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    match /adminVault/{docId} {
+      // Strictly owner-only: never readable or writable by visitors or non-owner accounts.
+      allow get: if isValidId(docId) && docId == 'config' && isOwnerAdmin();
+      allow list: if false;
+
+      allow create: if isValidId(docId) &&
+        docId == 'config' &&
+        isOwnerAdmin() &&
+        incoming().keys().hasAll([
+          'version', 'passwordHash', 'twoFactorEnabled',
+          'recoveryCodeHashes', 'keyMode', 'updatedAtIso', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'version', 'passwordHash', 'twoFactorEnabled', 'twoFactorSecretEnc',
+          'recoveryCodeHashes', 'keyMode', 'vaultKeyHex', 'updatedAtIso', 'updatedAt'
+        ]) &&
+        isValidAdminVaultConfig(incoming());
+
+      allow update: if isValidId(docId) &&
+        docId == 'config' &&
+        isOwnerAdmin() &&
+        isValidAdminVaultConfig(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'passwordHash', 'twoFactorEnabled', 'twoFactorSecretEnc',
+          'recoveryCodeHashes', 'keyMode', 'vaultKeyHex', 'updatedAtIso', 'updatedAt'
+        ]);
+
+      allow delete: if false;
     }
   }
 }

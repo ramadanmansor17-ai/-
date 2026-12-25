@@ -1,6 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { Clock, Flame } from 'lucide-react';
-import { getOfferCountdownSnapshot, padTimerUnit } from '../utils/offerTimer';
+import {
+  getOfferCountdownSnapshot,
+  getProductOfferCountdownSnapshot,
+  padTimerUnit,
+  useSharedSecondTick,
+} from '../utils/offerTimer';
 
 interface OfferCountdownProps {
   startAt?: string;
@@ -15,14 +20,7 @@ export function OfferCountdown({
   variant = 'hero',
   className = '',
 }: OfferCountdownProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const nowMs = useSharedSecondTick();
 
   const snapshot = useMemo(
     () => getOfferCountdownSnapshot(startAt, endAt, nowMs),
@@ -157,6 +155,160 @@ export function OfferCountdown({
                 aria-hidden="true"
                 className={`font-display text-lg sm:text-2xl font-extrabold -mt-3 ${
                   isHero ? 'text-[#FDE047]/90' : 'text-[#B80000]'
+                }`}
+              >
+                :
+              </span>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+interface ProductOfferCountdownProps {
+  offerStartDate?: string;
+  offerEndDate?: string;
+  variant?: 'card' | 'detail' | 'form-preview';
+  className?: string;
+}
+
+export function ProductOfferCountdown({
+  offerStartDate,
+  offerEndDate,
+  variant = 'card',
+  className = '',
+}: ProductOfferCountdownProps) {
+  const hasScheduleInput = Boolean(offerStartDate?.trim() || offerEndDate?.trim());
+  const nowMs = useSharedSecondTick(hasScheduleInput);
+
+  const snapshot = useMemo(
+    () => getProductOfferCountdownSnapshot(offerStartDate, offerEndDate, nowMs),
+    [offerStartDate, offerEndDate, nowMs]
+  );
+
+  const hasCountdownTarget =
+    snapshot.phase === 'upcoming' ||
+    (snapshot.phase === 'active' && snapshot.endMs !== null);
+
+  if (snapshot.phase === 'ended') {
+    return (
+      <div
+        role="timer"
+        aria-live="polite"
+        className={`flex items-center justify-center gap-1.5 rounded-lg border border-[#E6DDD5] bg-[#F5EFEA] px-2.5 py-2 text-[11px] font-bold text-[#7D6660] ${className}`}
+      >
+        <Clock className="h-3.5 w-3.5 shrink-0" />
+        <span>انتهى وقت عرض هذا الصنف</span>
+      </div>
+    );
+  }
+
+  if (!hasCountdownTarget) {
+    if (variant === 'form-preview') {
+      return (
+        <div
+          className={`flex items-center gap-2 rounded-lg border border-dashed border-[#D6C9BE] bg-white px-3 py-2 text-[11px] font-semibold text-[#7D6660] ${className}`}
+        >
+          <Clock className="h-3.5 w-3.5 shrink-0" />
+          <span>حدّد وقت انتهاء العرض لهذا الصنف ليظهر له عداد الأيام والساعات والدقائق والثواني</span>
+        </div>
+      );
+    }
+    return null;
+  }
+
+  const isDetail = variant === 'detail' || variant === 'form-preview';
+  const headingLabel =
+    snapshot.phase === 'upcoming'
+      ? 'يبدأ عرض الصنف خلال'
+      : snapshot.isUrgent
+      ? 'سارع! ينتهي العرض خلال'
+      : 'ينتهي العرض خلال';
+
+  const units = [
+    { key: 'days', value: padTimerUnit(snapshot.days), label: 'أيام' },
+    { key: 'hours', value: padTimerUnit(snapshot.hours), label: 'ساعات' },
+    { key: 'minutes', value: padTimerUnit(snapshot.minutes), label: 'دقائق' },
+    { key: 'seconds', value: padTimerUnit(snapshot.seconds), label: 'ثواني' },
+  ];
+
+  return (
+    <div
+      role="timer"
+      aria-live="off"
+      aria-label={`${headingLabel} ${snapshot.days} أيام و${snapshot.hours} ساعات و${snapshot.minutes} دقائق و${snapshot.seconds} ثواني`}
+      className={`w-full rounded-xl border transition-colors ${
+        snapshot.phase === 'upcoming'
+          ? 'border-amber-300/90 bg-amber-50/90 text-[#1E0303]'
+          : snapshot.isUrgent
+          ? 'border-[#B80000]/40 bg-[#FDF0F0] text-[#1E0303]'
+          : 'border-[#E6DDD5] bg-[#FAF6F2] text-[#1E0303]'
+      } ${isDetail ? 'px-3.5 py-2.5' : 'px-2.5 py-2'} ${className}`}
+    >
+      <div
+        className={`flex items-center justify-between gap-1.5 font-extrabold ${
+          isDetail ? 'mb-2 text-xs' : 'mb-1.5 text-[10px]'
+        }`}
+      >
+        <div className="flex items-center gap-1 min-w-0">
+          {snapshot.isUrgent ? (
+            <Flame className={`${isDetail ? 'h-3.5 w-3.5' : 'h-3 w-3'} shrink-0 text-[#B80000]`} />
+          ) : (
+            <Clock
+              className={`${isDetail ? 'h-3.5 w-3.5' : 'h-3 w-3'} shrink-0 ${
+                snapshot.phase === 'upcoming' ? 'text-amber-700' : 'text-[#8F0303]'
+              }`}
+            />
+          )}
+          <span
+            className={`truncate ${
+              snapshot.phase === 'upcoming' ? 'text-amber-950' : 'text-[#7A0404]'
+            }`}
+          >
+            {headingLabel}
+          </span>
+        </div>
+        {snapshot.phase === 'active' && (
+          <span
+            className="h-1.5 w-1.5 rounded-full bg-[#B80000] animate-pulse shrink-0"
+            aria-hidden="true"
+          />
+        )}
+      </div>
+
+      {/* Explicit RTL order: أيام : ساعات : دقائق : ثواني */}
+      <div className={`flex items-center justify-between ${isDetail ? 'gap-1.5' : 'gap-1'}`}>
+        {units.map((unit, idx) => (
+          <div key={unit.key} className="contents">
+            <div
+              className={`min-w-0 flex-1 rounded-lg border bg-white text-center shadow-2xs ${
+                snapshot.isUrgent ? 'border-[#B80000]/25' : 'border-[#E6DDD5]'
+              } ${isDetail ? 'px-1.5 py-1.5' : 'px-1 py-1'}`}
+            >
+              <div
+                dir="ltr"
+                className={`font-display font-extrabold leading-none tabular-nums ${
+                  isDetail ? 'text-base sm:text-lg' : 'text-[13px] sm:text-sm'
+                } ${unit.key === 'seconds' ? 'text-[#B80000]' : 'text-[#1E0303]'}`}
+              >
+                {unit.value}
+              </div>
+              <div
+                className={`mt-0.5 font-bold leading-none text-[#7D6660] ${
+                  isDetail ? 'text-[10px]' : 'text-[9px]'
+                }`}
+              >
+                {unit.label}
+              </div>
+            </div>
+
+            {idx < units.length - 1 && (
+              <span
+                aria-hidden="true"
+                className={`font-display font-extrabold shrink-0 -mt-2 ${
+                  isDetail ? 'text-sm text-[#B80000]' : 'text-[11px] text-[#B80000]/75'
                 }`}
               >
                 :

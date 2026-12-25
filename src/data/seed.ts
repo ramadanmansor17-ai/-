@@ -1,6 +1,6 @@
-import type { Category, OfferFlyer, Product, StoreSettings } from '../types';
-import { DEFAULT_OFFER_END_AT, DEFAULT_OFFER_START_AT } from '../utils/offerTimer';
-import { getReviewedSellingMethod } from './sellingMethodsSeed';
+import type { Category, OfferFlyer, Product, StoreSettings } from '../types.ts';
+import { DEFAULT_OFFER_END_AT, DEFAULT_OFFER_START_AT } from '../utils/offerTimer.ts';
+import { getReviewedSellingMethod } from './sellingMethodsSeed.ts';
 
 export type { OfferFlyer };
 
@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   offerStartAt: DEFAULT_OFFER_START_AT,
   offerEndAt: DEFAULT_OFFER_END_AT,
   showOfferCountdown: true,
+  isFlyersHidden: false,
 };
 
 export const OFFER_FLYERS: OfferFlyer[] = [

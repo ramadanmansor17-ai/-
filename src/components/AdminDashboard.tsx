@@ -23,6 +23,7 @@ import {
   ArrowUpDown,
   CloudUpload,
   ShieldCheck,
+  ShieldAlert,
   BarChart3,
   MapPin,
   Clock,
@@ -30,10 +31,12 @@ import {
 import type {
   AdminTab,
   Category,
+  OfferFlyer,
   Product,
   ProductStatus,
   StoreSettings,
 } from '../types';
+import type { DeltaPlanCounts, LastSyncStats } from '../lib/deltaSync';
 import { CURRENCY_SUGGESTIONS } from '../data/seed';
 import { REVIEWED_PRODUCT_SELLING_METHODS } from '../data/sellingMethodsSeed';
 import {
@@ -62,6 +65,7 @@ import { ProductFormModal } from './ProductFormModal';
 import { QRCodePanel } from './QRCodePanel';
 import { DailyVisitsPanel } from './DailyVisitsPanel';
 import { SearchAnalyticsPanel } from './SearchAnalyticsPanel';
+import { AdminSecurityPanel } from './AdminSecurityPanel';
 import { OfferCountdown } from './OfferCountdown';
 import {
   formatOfferWindowArabic,
@@ -78,14 +82,17 @@ interface AdminDashboardProps {
   onSaveProduct: (product: Product) => void;
   onDeleteProduct: (productId: string) => void;
   onToggleProductActive: (productId: string) => void;
-  onDeleteExpiredProducts: () => void;
+  onDeleteExpiredProducts: (includeFlyers: boolean) => void;
+  onDeleteAllProducts?: () => void;
+  onRestoreDefaultProducts?: () => void;
   onSaveCategory: (category: Category) => void;
+  onToggleCategoryHidden?: (categoryId: string) => void;
   onDeleteCategory: (categoryId: string) => void;
   onMoveCategory: (categoryId: string, direction: 'prev' | 'next') => void;
   onReorderCategory: (sourceId: string, targetId: string) => void;
   onMoveProduct: (productId: string, direction: 'prev' | 'next', visibleIds: string[]) => void;
   onReorderProduct: (sourceId: string, targetId: string) => void;
-  onSaveSettings: (settings: StoreSettings) => void;
+  onSaveSettings: (settings: StoreSettings, successMessage?: string) => void;
   savedCountLabels?: string[];
   onSaveCountLabel?: (label: string) => void;
   onRemoveSavedCountLabel?: (label: string) => void;
@@ -101,11 +108,36 @@ interface AdminDashboardProps {
   isCloudAdmin?: boolean;
   cloudAdminEmail?: string | null;
   cloudAuthError?: string | null;
+  cloudSyncError?: string | null;
   isConnectingCloud?: boolean;
   onConnectOwnerGoogle: () => Promise<void>;
+  pendingCloudSync?: boolean;
+  deltaCounts?: DeltaPlanCounts;
+  failedSyncCount?: number;
+  lastSyncStats?: LastSyncStats | null;
+  baselineReady?: boolean;
+  base64ImageCount?: number;
+  base64ImageKB?: number;
+  migrationBackupCount?: number;
+  isMigratingImages?: boolean;
+  storageNotice?: string | null;
+  onMigrateImagesToStorage?: () => Promise<void>;
+  onRollbackMigratedImages?: () => Promise<void>;
   hasOutdatedCloudCatalog?: boolean;
   isOfferCountdownEnded?: boolean;
   requestedTab?: { tab: AdminTab; nonce: number } | null;
+  flyers?: OfferFlyer[];
+  onToggleFlyersHidden?: () => void;
+  onDeleteFlyers?: () => void;
+  onOpenStorefrontForEdit?: () => void;
+  onRestoreServerBackup?: (snapshot: {
+    categories: Category[];
+    products: Product[];
+    flyers: OfferFlyer[];
+    settings: StoreSettings;
+  }) => Promise<void> | void;
+  securityAlertCount?: number;
+  onSecurityAlertsChanged?: (count: number) => void;
   onLogout: () => void;
   onNotify: (message: string, tone?: 'success' | 'error') => void;
 }
@@ -125,7 +157,9 @@ export function AdminDashboard({
   onDeleteProduct,
   onToggleProductActive,
   onDeleteExpiredProducts,
+  onDeleteAllProducts,
   onSaveCategory,
+  onToggleCategoryHidden,
   onDeleteCategory,
   onMoveCategory,
   onReorderCategory,
@@ -143,11 +177,32 @@ export function AdminDashboard({
   isCloudAdmin = false,
   cloudAdminEmail = null,
   cloudAuthError = null,
+  cloudSyncError = null,
   isConnectingCloud = false,
   onConnectOwnerGoogle,
+  pendingCloudSync = false,
+  deltaCounts,
+  failedSyncCount = 0,
+  lastSyncStats = null,
+  baselineReady = false,
+  base64ImageCount = 0,
+  base64ImageKB = 0,
+  migrationBackupCount = 0,
+  isMigratingImages = false,
+  storageNotice = null,
+  onMigrateImagesToStorage,
+  onRollbackMigratedImages,
   hasOutdatedCloudCatalog = false,
   isOfferCountdownEnded = false,
   requestedTab = null,
+  flyers = [],
+  onToggleFlyersHidden,
+  onDeleteFlyers,
+  onRestoreDefaultProducts,
+  onOpenStorefrontForEdit,
+  onRestoreServerBackup,
+  securityAlertCount = 0,
+  onSecurityAlertsChanged,
   onLogout,
   onNotify,
 }: AdminDashboardProps) {
@@ -171,6 +226,9 @@ export function AdminDashboard({
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [confirmDeleteProduct, setConfirmDeleteProduct] = useState<Product | null>(null);
   const [confirmDeleteExpired, setConfirmDeleteExpired] = useState(false);
+  const [includeExpiredFlyers, setIncludeExpiredFlyers] = useState(false);
+  const [confirmDeleteAllFlyers, setConfirmDeleteAllFlyers] = useState(false);
+  const [confirmDeleteAllProducts, setConfirmDeleteAllProducts] = useState(false);
 
   // Drag & drop reorder state
   const [dragProductId, setDragProductId] = useState<string | null>(null);
@@ -347,25 +405,22 @@ export function AdminDashboard({
 
   const handleSaveSettingsSubmit = (e: FormEvent) => {
     e.preventDefault();
-    onSaveSettings({
-      ...settingsDraft,
-      storeName: settingsDraft.storeName.trim() || 'عمران مول',
-      currency: settingsDraft.currency.trim() || 'ر.س',
-      publicUrl: settingsDraft.publicUrl.trim() || window.location.origin,
-      branches: normalizeBranchList(settingsDraft.branches ?? settings.branches, 20),
-      savedCountLabels: normalizeSavedCountLabels(
-        settings.savedCountLabels ?? settingsDraft.savedCountLabels,
-        30
-      ),
-      offerStartAt: normalizeOfferDateTime(settings.offerStartAt),
-      offerEndAt: normalizeOfferDateTime(settings.offerEndAt),
-      showOfferCountdown: settings.showOfferCountdown !== false,
-    });
-    onNotify(
-      isCloudAdmin
-        ? 'تم حفظ إعدادات المتجر على السحابة لجميع الزبائن.'
-        : 'تم الحفظ محلياً فقط — اضغط «ربط حساب Google للمالك» بالأعلى لتصل الإعدادات لكل الزبائن.',
-      isCloudAdmin ? 'success' : 'error'
+    onSaveSettings(
+      {
+        ...settingsDraft,
+        storeName: settingsDraft.storeName.trim() || 'عمران مول',
+        currency: settingsDraft.currency.trim() || 'ر.س',
+        publicUrl: settingsDraft.publicUrl.trim() || window.location.origin,
+        branches: normalizeBranchList(settingsDraft.branches ?? settings.branches, 20),
+        savedCountLabels: normalizeSavedCountLabels(
+          settings.savedCountLabels ?? settingsDraft.savedCountLabels,
+          30
+        ),
+        offerStartAt: normalizeOfferDateTime(settings.offerStartAt),
+        offerEndAt: normalizeOfferDateTime(settings.offerEndAt),
+        showOfferCountdown: settings.showOfferCountdown !== false,
+      },
+      'تم حفظ إعدادات المتجر محلياً — اضغط «مزامنة الآن» لإرسالها إلى السحابة.'
     );
   };
 
@@ -388,19 +443,16 @@ export function AdminDashboard({
       offerEndAt: normEnd,
       showOfferCountdown: showCountdownDraft,
     };
-    onSaveSettings(nextSettings);
+    onSaveSettings(
+      nextSettings,
+      'تم حفظ بداية ونهاية العرض محلياً — اضغط «مزامنة الآن» لتحديثها لجميع الزبائن.'
+    );
     setSettingsDraft((prev) => ({
       ...prev,
       offerStartAt: normStart,
       offerEndAt: normEnd,
       showOfferCountdown: showCountdownDraft,
     }));
-    onNotify(
-      isCloudAdmin
-        ? 'تم حفظ بداية ونهاية العرض وتحديث المؤقت التنازلي لجميع الزبائن.'
-        : 'تم الحفظ محلياً فقط — اضغط «ربط حساب Google للمالك» بالأعلى ليظهر المؤقت لكل الزبائن.',
-      isCloudAdmin ? 'success' : 'error'
-    );
   };
 
   const handleAddManagedBranch = (e: FormEvent) => {
@@ -433,12 +485,18 @@ export function AdminDashboard({
     onNotify(`تم حذف «${branchName}» من قائمة الأفرع.`);
   };
 
-  const tabs: Array<{ id: AdminTab; label: string; Icon: typeof Package }> = [
+  const tabs: Array<{ id: AdminTab; label: string; Icon: typeof Package; badge?: number }> = [
     { id: 'products', label: 'المنتجات', Icon: Package },
     { id: 'categories', label: 'الأقسام', Icon: FolderPlus },
     { id: 'visits', label: 'الزيارات', Icon: BarChart3 },
     { id: 'search', label: 'تحليلات البحث', Icon: Search },
     { id: 'qr', label: 'رمز QR', Icon: QrCode },
+    {
+      id: 'security',
+      label: 'الأمان والمراقبة',
+      Icon: securityAlertCount > 0 ? ShieldAlert : ShieldCheck,
+      badge: securityAlertCount > 0 ? securityAlertCount : undefined,
+    },
     { id: 'settings', label: 'الإعدادات والنسخ', Icon: Settings },
   ];
 
@@ -490,45 +548,224 @@ export function AdminDashboard({
         </div>
       </div>
 
-      {/* Cloud Sync Auth Banner */}
-      {!isCloudAdmin ? (
-        <div className="mb-4 flex flex-col gap-3 rounded-2xl border border-amber-400/60 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between print-hide">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white">
-              <ShieldCheck className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-sm font-extrabold text-[#1E0303]">
-                فعّل المزامنة السحابية ليصل القفل والتعديلات لكل الزبائن
-              </p>
-              <p className="mt-0.5 text-xs text-[#523E3A] leading-5">
-                أنت داخل لوحة الإدارة الآن. اضغط على الزر لتأكيد حساب Google للمالك حتى يتم حفظ قفل الموقع وتعديلات العروض على السحابة لجميع الأجهزة.
-              </p>
-              {cloudAuthError && (
-                <p className="mt-1.5 text-xs font-bold text-[#B80000]">
-                  {cloudAuthError}
-                </p>
-              )}
-            </div>
+      {/* Local-First Manual Delta Sync Bar */}
+      {(() => {
+        const dc: DeltaPlanCounts = deltaCounts ?? {
+          added: 0,
+          updated: 0,
+          sortOnly: 0,
+          deleted: 0,
+          skipped: 0,
+          totalWrites: 0,
+        };
+        const updatedTotal = dc.updated + dc.sortOnly;
+        const hasPendingChanges = dc.totalWrites > 0 || pendingCloudSync;
+        const formattedLastSyncTime = (() => {
+          if (!lastSyncStats?.syncedAt) return '';
+          try {
+            return new Intl.DateTimeFormat('ar-JO', {
+              hour: '2-digit',
+              minute: '2-digit',
+            }).format(new Date(lastSyncStats.syncedAt));
+          } catch {
+            return '';
+          }
+        })();
+
+        const statsStrip = (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-xs font-bold text-[#3D2E2A]">
+            <span>إضافة: {dc.added}</span>
+            <span className="text-[#C8B9AE]">•</span>
+            <span>
+              تعديل: {updatedTotal}
+              {dc.sortOnly > 0 ? ` (منها ${dc.sortOnly} ترتيب)` : ''}
+            </span>
+            <span className="text-[#C8B9AE]">•</span>
+            <span className={dc.deleted > 0 ? 'text-[#B80000]' : ''}>حذف: {dc.deleted}</span>
+            <span className="text-[#C8B9AE]">•</span>
+            <span className="text-[#4D8B1E]">غير متغير (متجاهَل): {dc.skipped}</span>
+            <span className="text-[#C8B9AE]">•</span>
+            <span className={dc.totalWrites > 0 ? 'text-[#7A0404]' : 'text-[#4D8B1E]'}>
+              الكتابات المتوقعة: {dc.totalWrites}
+            </span>
           </div>
-          <button
-            type="button"
-            disabled={isConnectingCloud}
-            onClick={() => void onConnectOwnerGoogle()}
-            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-[#1E0303] px-5 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-[#B80000] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+        );
+
+        if (!isCloudAdmin) {
+          return (
+            <div
+              className={`mb-4 flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between print-hide ${
+                hasPendingChanges
+                  ? 'border-[#B80000]/50 bg-[#FDF0F0]'
+                  : 'border-amber-400/60 bg-amber-50'
+              }`}
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white ${
+                    hasPendingChanges ? 'bg-[#B80000]' : 'bg-amber-500'
+                  }`}
+                >
+                  <ShieldCheck className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-extrabold text-[#1E0303]">
+                    {hasPendingChanges
+                      ? 'التغييرات محفوظة محلياً وبانتظار «مزامنة الآن»'
+                      : 'الحفظ محلي أولاً لتوفير عمليات الكتابة السحابية'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#523E3A] leading-5">
+                    جميع الإضافات والتعديلات والحذوفات تُحفظ محلياً بدون أي كتابة فورية على Firestore. اربط حساب Google للمالك ثم اضغط «مزامنة الآن» لإرسال التغييرات دفعة واحدة.
+                  </p>
+                  {statsStrip}
+                  {cloudAuthError && (
+                    <p className="mt-1.5 text-xs font-bold text-[#B80000]">
+                      {cloudAuthError}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {cloudAuthError && typeof window !== 'undefined' && window.self !== window.top && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#1E0303]/20 bg-white px-4 py-2.5 text-xs font-bold text-[#1E0303] hover:bg-[#FAF6F2] whitespace-nowrap"
+                  >
+                    فتح في المتصفح
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={isConnectingCloud}
+                  onClick={() => void onConnectOwnerGoogle()}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-[#1E0303] px-5 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-[#B80000] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                >
+                  <ShieldCheck className="h-4 w-4 text-[#FDE047]" />
+                  <span>{isConnectingCloud ? 'جارٍ الاتصال...' : 'ربط حساب Google للمالك'}</span>
+                </button>
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            className={`mb-4 rounded-2xl border p-4 text-xs font-semibold print-hide ${
+              failedSyncCount > 0 || cloudSyncError
+                ? 'border-[#B80000]/50 bg-[#FDF0F0] text-[#7A0404]'
+                : dc.totalWrites > 0
+                  ? 'border-amber-400/70 bg-amber-50/80 text-[#523E3A]'
+                  : 'border-[#4D8B1E]/30 bg-white text-[#3A6B15]'
+            }`}
           >
-            <ShieldCheck className="h-4 w-4 text-[#FDE047]" />
-            <span>{isConnectingCloud ? 'جارٍ الاتصال...' : 'ربط حساب Google للمالك'}</span>
-          </button>
-        </div>
-      ) : (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4D8B1E]/25 bg-white px-4 py-2.5 text-xs font-semibold text-[#3A6B15] print-hide">
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldCheck className="h-4 w-4" />
-            <span>المزامنة السحابية مفعّلة ({cloudAdminEmail}) — القفل وجميع التعديلات تظهر فوراً لكل الزبائن.</span>
-          </span>
-        </div>
-      )}
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-sm font-extrabold text-[#1E0303]">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-[#4D8B1E]" />
+                  <span>
+                    {isSyncingCloud
+                      ? 'جارٍ إرسال التغييرات فقط في دفعات إلى السحابة...'
+                      : failedSyncCount > 0
+                        ? `فشلت مزامنة ${failedSyncCount} عناصر — التغييرات محفوظة محلياً ولن تُعاد العناصر الناجحة`
+                        : dc.totalWrites > 0
+                          ? `توجد ${dc.totalWrites} عملية تغيير جاهزة للإرسال إلى السحابة (${cloudAdminEmail})`
+                          : baselineReady
+                            ? `كل البيانات متطابقة مع السحابة (${cloudAdminEmail}) — لا توجد كتابات معلّقة`
+                            : `متصل (${cloudAdminEmail}) — الحفظ محلي أولاً بدون كتابة تلقائية`}
+                  </span>
+                </div>
+                {statsStrip}
+              </div>
+
+              <button
+                type="button"
+                disabled={isSyncingCloud || (dc.totalWrites === 0 && failedSyncCount === 0)}
+                onClick={() => void onSyncAllToCloud()}
+                className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-xs sm:text-sm font-extrabold text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap ${
+                  failedSyncCount > 0 || cloudSyncError || dc.totalWrites > 0
+                    ? 'bg-[#B80000] hover:bg-[#7A0404]'
+                    : 'bg-[#1E0303] hover:bg-[#4D8B1E]'
+                }`}
+              >
+                <CloudUpload className="h-4 w-4 text-[#FDE047]" />
+                <span>{isSyncingCloud ? 'جارٍ المزامنة...' : 'مزامنة الآن'}</span>
+              </button>
+            </div>
+
+            {cloudSyncError && (
+              <p className="mt-2 border-t border-[#B80000]/15 pt-2 text-xs font-bold text-[#B80000] leading-5">
+                سبب تعليق المزامنة الأخير: {cloudSyncError}
+              </p>
+            )}
+
+            {lastSyncStats && (
+              <p className="mt-2 border-t border-black/10 pt-2 text-[11px] font-semibold text-[#523E3A]">
+                آخر مزامنة{formattedLastSyncTime ? ` (${formattedLastSyncTime})` : ''}:{' '}
+                <strong className="text-[#1E0303]">
+                  {lastSyncStats.actualWrites} عملية كتابة فعلية
+                </strong>{' '}
+                — إضافة {lastSyncStats.added} • تعديل {lastSyncStats.updated + lastSyncStats.sortOnly} • حذف{' '}
+                {lastSyncStats.deleted} • متجاهَل {lastSyncStats.skipped}
+                {lastSyncStats.failedCount > 0 ? (
+                  <span className="text-[#B80000] font-bold">
+                    {' '}• فشل {lastSyncStats.failedCount} (محفوظة محلياً)
+                  </span>
+                ) : null}
+              </p>
+            )}
+
+            {(base64ImageCount > 0 || migrationBackupCount > 0 || storageNotice) && (
+              <div className="mt-2.5 flex flex-col gap-2 border-t border-black/10 pt-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 text-[11px] font-semibold text-[#523E3A]">
+                  {base64ImageCount > 0 ? (
+                    <span>
+                      صور مخزنة كـ Base64 داخل Firestore:{' '}
+                      <strong className="text-[#B80000]">
+                        {base64ImageCount} صورة ({base64ImageKB} KB)
+                      </strong>{' '}
+                      — نقلها إلى Storage يخفض حجم المستند وتكلفة التعديل إلى ≈ 1 Write Unit.
+                    </span>
+                  ) : (
+                    <span className="text-[#3A6B15]">
+                      تم فصل جميع الصور عن مستندات Firestore بنجاح.
+                    </span>
+                  )}
+                  {storageNotice && (
+                    <p className="mt-1 font-bold text-[#B80000] leading-5">{storageNotice}</p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {base64ImageCount > 0 && onMigrateImagesToStorage && (
+                    <button
+                      type="button"
+                      disabled={isMigratingImages || isSyncingCloud}
+                      onClick={() => void onMigrateImagesToStorage()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1E0303] px-3.5 py-2 text-[11px] font-bold text-white hover:bg-[#4D8B1E] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5 text-[#FDE047]" />
+                      <span>
+                        {isMigratingImages ? 'جارٍ النقل...' : 'نقل تدريجي (3 صور) إلى Storage'}
+                      </span>
+                    </button>
+                  )}
+                  {migrationBackupCount > 0 && onRollbackMigratedImages && (
+                    <button
+                      type="button"
+                      disabled={isMigratingImages || isSyncingCloud}
+                      onClick={() => void onRollbackMigratedImages()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#1E0303]/20 bg-white px-3 py-2 text-[11px] font-bold text-[#1E0303] hover:bg-[#FAF6F2] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>تراجع عن النقل ({migrationBackupCount})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* One-click New Edition Publish Banner (shown only while old cloud catalog exists) */}
       {hasOutdatedCloudCatalog && (
@@ -583,22 +820,31 @@ export function AdminDashboard({
           <div className="min-w-0">
             <p className="text-sm font-extrabold text-[#1E0303]">
               {settings.isStoreClosed
-                ? 'الموقع مقفل حالياً يدوياً أمام الزبائن'
+                ? 'الموقع مقفل حالياً أمام الآخرين — ومفتوح لك للتعديل'
                 : isOfferCountdownEnded
-                  ? 'تم إغلاق الموقع تلقائياً أمام الزبائن لانتهاء عداد العرض'
+                  ? 'انتهى عداد العرض — يتبقى فقط العروض الخاصة والخضار والفواكه'
                   : 'الموقع مفتوح ويعرض جميع العروض للزبائن'}
             </p>
             <p className="mt-0.5 text-xs text-[#523E3A] leading-5">
               {settings.isStoreClosed
-                ? 'يظهر للزبائن حالياً فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه»، وباقي الأقسام والمجلة مخفية عنهم.'
+                ? 'جميع الأقسام والمنتجات (بما فيها العروض الخاصة والخضار والفواكه) والمجلة مقفلة ومخفية أمام الآخرين وتظهر لهم رسالة الإغلاق، بينما تبقى «صفحة الزبائن» مفتوحة لك وحدك بجميع العروض لتعديل اللازم قبل إعادة الفتح.'
                 : isOfferCountdownEnded
-                  ? 'يتبقى للزبائن حالياً فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه» وتختفي باقي الأقسام والمجلة. لفتح كامل الموقع من جديد حدّث وقت نهاية العرض من الإعدادات.'
-                  : 'عند قفل الموقع أو عند انتهاء عداد العرض سيتبقى للزبائن فقط قسم «العروض الخاصة» وقسم «الخضار والفواكه»، وتختفي باقي الأقسام والمجلة.'}
+                  ? 'تختفي المجلة وباقي الأقسام تلقائياً عند انتهاء العداد، وإذا انتهى عرض أصناف العروض الخاصة أو الخضار والفواكه يختفي القسم الفارغ تلقائياً أيضاً. لفتح كامل الموقع حدّث وقت العرض من الإعدادات.'
+                  : 'عند الضغط على «قفل الموقع بالكامل» يُقفل الموقع أمام الآخرين وتبقى صفحة الزبائن مفتوحة لك بجميع العروض لتعديل اللازم. أما عند انتهاء عداد العرض تلقائياً فيتبقى فقط «العروض الخاصة» و«الخضار والفواكه» ما دامت فيهما أصناف نشطة.'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {settings.isStoreClosed && onOpenStorefrontForEdit && (
+            <button
+              type="button"
+              onClick={onOpenStorefrontForEdit}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#1E0303]/25 bg-white px-4 py-2.5 text-xs sm:text-sm font-bold text-[#1E0303] hover:bg-[#FAF6F2] whitespace-nowrap cursor-pointer"
+            >
+              <span>فتح صفحة الزبائن للتعديل</span>
+            </button>
+          )}
           {isOfferCountdownEnded && !settings.isStoreClosed && (
             <button
               type="button"
@@ -626,15 +872,16 @@ export function AdminDashboard({
               if (isCloudAdmin) {
                 onNotify(
                   nextClosed
-                    ? 'تم قفل الموقع — يتبقى للزبائن فقط العروض الخاصة وقسم الخضار والفواكه.'
+                    ? 'تم حفظ قفل الموقع محلياً — اضغط «مزامنة الآن» لتطبيقه على صفحة الزبائن (عملية كتابة واحدة).'
                     : isOfferCountdownEnded
-                      ? 'تم إلغاء القفل اليدوي، لكن عداد العرض منتهٍ حالياً — حدّث وقت العرض لفتح كامل الموقع.'
-                      : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
+                      ? 'تم حفظ فتح القفل اليدوي محلياً (عداد العرض منتهٍ حالياً) — اضغط «مزامنة الآن» لتطبيقه.'
+                      : 'تم حفظ فتح الموقع محلياً — اضغط «مزامنة الآن» لإظهار جميع العروض للزبائن.'
                 );
               } else {
                 onNotify(
-                  'تم التغيير محلياً فقط. اضغط «ربط حساب Google للمالك» أعلى الصفحة ليُطبَّق على كل الزبائن.',
-                  'error'
+                  nextClosed
+                    ? 'تم حفظ قفل الموقع محلياً. اربط حساب Google للمالك ثم اضغط «مزامنة الآن» لتطبيقه للزبائن.'
+                    : 'تم حفظ فتح الموقع محلياً. اربط حساب Google للمالك ثم اضغط «مزامنة الآن» لتطبيقه للزبائن.'
                 );
               }
             }}
@@ -647,12 +894,12 @@ export function AdminDashboard({
             {settings.isStoreClosed ? (
               <>
                 <Unlock className="h-4 w-4" />
-                <span>فتح القفل اليدوي</span>
+                <span>{isOfferCountdownEnded ? 'فتح القفل اليدوي' : 'فتح الموقع للزبائن'}</span>
               </>
             ) : (
               <>
                 <Lock className="h-4 w-4" />
-                <span>قفل الموقع وإبقاء الخاصة والخضار</span>
+                <span>قفل الموقع بالكامل</span>
               </>
             )}
           </button>
@@ -661,7 +908,7 @@ export function AdminDashboard({
 
       {/* Tabs Bar */}
       <div className="mb-7 flex items-center gap-1 overflow-x-auto no-scrollbar rounded-xl bg-[#F3ECE6] p-1 print-hide">
-        {tabs.map(({ id, label, Icon }) => (
+        {tabs.map(({ id, label, Icon, badge }) => (
           <button
             key={id}
             type="button"
@@ -675,8 +922,13 @@ export function AdminDashboard({
                 : 'text-[#523E3A] hover:text-[#1E0303]'
             }`}
           >
-            <Icon className="h-4 w-4 shrink-0" />
+            <Icon className={`h-4 w-4 shrink-0 ${badge ? 'text-[#B80000]' : ''}`} />
             <span>{label}</span>
+            {badge !== undefined && badge > 0 && (
+              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[#B80000] px-1.5 text-[10px] font-extrabold text-white tabular-nums">
+                {badge}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -840,13 +1092,71 @@ export function AdminDashboard({
                 </select>
               )}
 
+              {onRestoreDefaultProducts && (
+                <button
+                  type="button"
+                  onClick={onRestoreDefaultProducts}
+                  className="rounded-lg border border-[#4D8B1E]/40 bg-[#4D8B1E]/10 px-3.5 py-2.5 text-xs font-bold text-[#4D8B1E] hover:bg-[#4D8B1E]/20 cursor-pointer whitespace-nowrap"
+                >
+                  استعادة العروض الخاصة والمحذوفة
+                </button>
+              )}
+
               {counts.expired > 0 && (
                 <button
                   type="button"
-                  onClick={() => setConfirmDeleteExpired(true)}
+                  onClick={() => {
+                    setIncludeExpiredFlyers(false);
+                    setConfirmDeleteExpired(true);
+                  }}
                   className="rounded-lg border border-[#B80000]/30 bg-[#B80000]/5 px-3.5 py-2.5 text-xs font-bold text-[#B80000] hover:bg-[#B80000]/10 cursor-pointer whitespace-nowrap"
                 >
                   حذف المنتهية ({counts.expired})
+                </button>
+              )}
+
+              {onToggleFlyersHidden && (
+                <button
+                  type="button"
+                  onClick={onToggleFlyersHidden}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                    settings.isFlyersHidden
+                      ? 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                      : 'border-[#E6DDD5] bg-white text-[#1E0303] hover:border-[#B80000] hover:text-[#B80000]'
+                  }`}
+                >
+                  {settings.isFlyersHidden ? (
+                    <>
+                      <Eye className="h-3.5 w-3.5 text-amber-700" />
+                      <span>المجلة مخفية (إظهار للزبائن)</span>
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5" />
+                      <span>إخفاء مجلة العروض عن الزبائن</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {onDeleteFlyers && flyers && flyers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteAllFlyers(true)}
+                  className="rounded-lg border border-[#B80000]/30 bg-[#B80000]/5 px-3.5 py-2.5 text-xs font-bold text-[#B80000] hover:bg-[#B80000]/10 cursor-pointer whitespace-nowrap"
+                >
+                  حذف مجلة عروض عمران مول ({flyers.length})
+                </button>
+              )}
+
+              {onDeleteAllProducts && products.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteAllProducts(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#B80000]/40 bg-[#B80000]/10 px-3.5 py-2.5 text-xs font-bold text-[#B80000] hover:bg-[#B80000] hover:text-white cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>حذف جميع المنتجات ({products.length})</span>
                 </button>
               )}
             </div>
@@ -1099,12 +1409,65 @@ export function AdminDashboard({
       {/* ==================== TAB 2: CATEGORIES ==================== */}
       {activeTab === 'categories' && (
         <section className="max-w-3xl space-y-6">
+          {onToggleFlyersHidden && (
+            <div
+              className={`rounded-xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+                settings.isFlyersHidden
+                  ? 'border-amber-300 bg-amber-50'
+                  : 'border-[#E6DDD5] bg-white'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-display text-base sm:text-lg font-bold text-[#1E0303]">
+                    مجلة عروض عمران مول
+                  </h2>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                      settings.isFlyersHidden
+                        ? 'bg-amber-200/80 text-amber-950'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {settings.isFlyersHidden ? 'مخفية عن الزبائن' : `ظاهرة للزبائن (${flyers.length} صفحة)`}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs leading-5 text-[#523E3A]">
+                  {settings.isFlyersHidden
+                    ? 'تبويب وصفحات مجلة عروض عمران مول مخفيان حالياً عن الزبائن ويمكنك إعادتهما بضغطة زر دون حذف الصور.'
+                    : 'يمكنك إخفاء مجلة عروض عمران مول بالكامل عن الزبائن مؤقتاً دون حذف صفحاتها، وإظهارها لاحقاً في أي وقت.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleFlyersHidden}
+                className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-4 py-2.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settings.isFlyersHidden
+                    ? 'bg-[#4D8B1E] text-white hover:bg-[#3A6D14]'
+                    : 'border border-[#B80000]/35 bg-[#FDF0F0] text-[#B80000] hover:bg-[#B80000] hover:text-white'
+                }`}
+              >
+                {settings.isFlyersHidden ? (
+                  <>
+                    <Eye className="h-4 w-4" />
+                    <span>إظهار المجلة للزبائن</span>
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-4 w-4" />
+                    <span>إخفاء المجلة عن الزبائن</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           <div className="rounded-xl border border-[#E6DDD5] bg-white p-5 sm:p-6">
             <h2 className="font-display text-lg font-bold text-[#1E0303] mb-1">
               إضافة قسم جديد
             </h2>
             <p className="text-xs text-[#7D6660] mb-4">
-              تظهر الأقسام مباشرة كخيارات تصفح وتصفية في صفحة الزبائن ونموذج إضافة المنتجات.
+              تظهر الأقسام تلقائياً للزبائن طالما تحتوي على صنف فعّال واحد على الأقل، وتختفي تلقائياً إذا انتهت عروض جميع أصنافها أو عند إخفائها يدوياً بالزر أدناه.
             </p>
             <form onSubmit={handleAddCategory} className="flex flex-col sm:flex-row gap-2.5">
               <input
@@ -1133,9 +1496,13 @@ export function AdminDashboard({
             </div>
             <div className="divide-y divide-[#F3ECE6]">
               {categories.map((cat, idx) => {
-                const count = products.filter((p) => p.categoryId === cat.id).length;
+                const catProducts = products.filter((p) => p.categoryId === cat.id);
+                const count = catProducts.length;
+                const activeCount = catProducts.filter((p) => getProductStatus(p) === 'active').length;
                 const isEditing = editingCatId === cat.id;
                 const isDragOver = dragOverCategoryId === cat.id && dragCategoryId !== cat.id;
+                const isManuallyHidden = Boolean(cat.isHidden);
+                const isAutoHiddenNoActive = !isManuallyHidden && activeCount === 0;
 
                 return (
                   <div
@@ -1160,8 +1527,12 @@ export function AdminDashboard({
                       setDragCategoryId(null);
                       setDragOverCategoryId(null);
                     }}
-                    className={`flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 transition-colors ${
-                      isDragOver ? 'bg-[#FDF0F0] ring-2 ring-inset ring-[#B80000]/40' : ''
+                    className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 sm:px-5 py-3.5 transition-colors ${
+                      isDragOver
+                        ? 'bg-[#FDF0F0] ring-2 ring-inset ring-[#B80000]/40'
+                        : isManuallyHidden
+                          ? 'bg-amber-50/50'
+                          : ''
                     }`}
                   >
                     {isEditing ? (
@@ -1218,19 +1589,62 @@ export function AdminDashboard({
                           </div>
 
                           <div className="min-w-0">
-                            <p className="text-sm font-bold text-[#1E0303] truncate">
-                              <span className="ml-1.5 text-xs font-semibold text-[#9E8B85] tabular-nums">
-                                {idx + 1}.
-                              </span>
-                              {cat.name}
-                            </p>
-                            <p className="text-xs text-[#7D6660] tabular-nums">
-                              {count} {count === 1 ? 'منتج' : 'منتجات'}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="text-sm font-bold text-[#1E0303] truncate">
+                                <span className="ml-1.5 text-xs font-semibold text-[#9E8B85] tabular-nums">
+                                  {idx + 1}.
+                                </span>
+                                {cat.name}
+                              </p>
+                              {isManuallyHidden ? (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-bold text-amber-900">
+                                  مخفي عن الزبائن
+                                </span>
+                              ) : isAutoHiddenNoActive ? (
+                                <span className="rounded bg-[#F3ECE6] px-1.5 py-0.5 text-[11px] font-bold text-[#7D6660]">
+                                  مخفي تلقائياً (لا توجد عروض فعّالة)
+                                </span>
+                              ) : (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-bold text-emerald-700">
+                                  ظاهر للزبائن
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-[#7D6660] tabular-nums mt-0.5">
+                              {count} {count === 1 ? 'منتج' : 'منتجات'} · {activeCount} فعّال
                             </p>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {onToggleCategoryHidden && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleCategoryHidden(cat.id)}
+                              title={
+                                isManuallyHidden
+                                  ? `إظهار قسم ${cat.name} للزبائن`
+                                  : `إخفاء قسم ${cat.name} بالكامل عن الزبائن`
+                              }
+                              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                isManuallyHidden
+                                  ? 'border-[#4D8B1E]/40 bg-[#4D8B1E] text-white hover:bg-[#3A6D14]'
+                                  : 'border-[#E6DDD5] bg-white text-[#523E3A] hover:border-[#B80000] hover:text-[#B80000]'
+                              }`}
+                            >
+                              {isManuallyHidden ? (
+                                <>
+                                  <Eye className="h-3.5 w-3.5" />
+                                  <span>إظهار للزبائن</span>
+                                </>
+                              ) : (
+                                <>
+                                  <EyeOff className="h-3.5 w-3.5" />
+                                  <span>إخفاء عن الزبائن</span>
+                                </>
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1312,7 +1726,29 @@ export function AdminDashboard({
         </section>
       )}
 
-      {/* ==================== TAB 4: SETTINGS & BACKUP ==================== */}
+      {/* ==================== TAB 4B: SECURITY & BACKUPS ==================== */}
+      {activeTab === 'security' && (
+        <AdminSecurityPanel
+          categories={categories}
+          products={products}
+          flyers={flyers}
+          settings={settings}
+          onRestoreServerBackup={
+            onRestoreServerBackup ??
+            ((snap) => {
+              onImportBackup({
+                categories: snap.categories,
+                products: snap.products,
+                settings: snap.settings,
+              });
+            })
+          }
+          onAlertsChanged={onSecurityAlertsChanged}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* ==================== TAB 5: SETTINGS & BACKUP ==================== */}
       {activeTab === 'settings' && (
         <section className="grid gap-6 lg:grid-cols-12">
           {/* Offer Countdown & Window Editor */}
@@ -1717,17 +2153,25 @@ export function AdminDashboard({
               )}
             </div>
 
-            {/* Fixed Security Notice */}
-            <div className="rounded-xl border border-[#E6DDD5] bg-white p-5 sm:p-6 space-y-2">
+            {/* Security Center Shortcut Notice */}
+            <div className="rounded-xl border border-[#E6DDD5] bg-white p-5 sm:p-6 space-y-2.5">
               <div className="flex items-center gap-2">
                 <Lock className="h-4 w-4 text-[#B80000]" />
                 <h2 className="font-display text-lg font-bold text-[#1E0303]">
-                  حماية لوحة الإدارة
+                  حماية لوحة الإدارة والنسخ التلقائي
                 </h2>
               </div>
               <p className="text-xs leading-6 text-[#523E3A]">
-                لوحة التحكم وتعديل الأسعار محمية بكلمة مرور ثابتة غير قابلة للتغيير من داخل الموقع. استخدم زر «خروج» أعلى الصفحة لإغلاق الجلسة عند الانتهاء.
+                تتحقق اللوحة من الصلاحيات على الخادم مع تسجيل خروج تلقائي بعد 15 دقيقة من عدم النشاط، ومصادقة ثنائية 2FA، وسجل تدقيق وتنبيهات أمنية، ونسخ احتياطي تلقائي منتظم.
               </p>
+              <button
+                type="button"
+                onClick={() => setActiveTab('security')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#B80000]/30 bg-[#FDF0F0] px-3.5 py-2 text-xs font-bold text-[#B80000] hover:bg-[#B80000] hover:text-white cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>فتح مركز الأمان والمراقبة</span>
+              </button>
             </div>
           </div>
         </section>
@@ -1780,8 +2224,51 @@ export function AdminDashboard({
           confirmLabel="حذف المنتهية"
           onCancel={() => setConfirmDeleteExpired(false)}
           onConfirm={() => {
-            onDeleteExpiredProducts();
+            onDeleteExpiredProducts(includeExpiredFlyers);
             setConfirmDeleteExpired(false);
+            setIncludeExpiredFlyers(false);
+          }}
+        >
+          <label className="mt-2 flex items-center gap-2.5 text-xs font-semibold text-[#523E3A] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeExpiredFlyers}
+              onChange={(e) => setIncludeExpiredFlyers(e.target.checked)}
+              className="h-4 w-4 rounded border-[#E6DDD5] text-[#B80000] focus:ring-[#B80000] cursor-pointer"
+            />
+            <span>مع إزالة صفحات مجلة عروض عمران مول أيضاً (إفراغ المجلة)</span>
+          </label>
+        </ConfirmDialog>
+      )}
+
+      {/* Inline Confirm Modal: Delete All Flyers */}
+      {confirmDeleteAllFlyers && (
+        <ConfirmDialog
+          title="حذف مجلة عروض عمران مول بالكامل"
+          message={`سيتم إفراغ وحذف جميع صفحات مجلة عروض عمران مول (${flyers?.length ?? 0} صفحة). هل ترغب بالمتابعة؟`}
+          confirmLabel="حذف المجلة بالكامل"
+          onCancel={() => setConfirmDeleteAllFlyers(false)}
+          onConfirm={() => {
+            onDeleteFlyers?.();
+            setConfirmDeleteAllFlyers(false);
+          }}
+        />
+      )}
+
+      {/* Inline Confirm Modal: Delete All Products */}
+      {confirmDeleteAllProducts && (
+        <ConfirmDialog
+          title="تأكيد حذف جميع المنتجات"
+          message={
+            isCloudAdmin
+              ? `سيتم حذف جميع المنتجات (${products.length} منتج) نهائياً من السحابة وصفحة الزبائن، مع الإبقاء على الأقسام والإعدادات ومجلة العروض. هل تريد المتابعة؟`
+              : `سيتم حذف جميع المنتجات (${products.length} منتج) محلياً فقط لأن حساب Google للمالك غير مربوط حالياً. اربط حساب Google أولاً ليتم حذفها من صفحة الزبائن أيضاً.`
+          }
+          confirmLabel="حذف جميع المنتجات"
+          onCancel={() => setConfirmDeleteAllProducts(false)}
+          onConfirm={() => {
+            onDeleteAllProducts?.();
+            setConfirmDeleteAllProducts(false);
           }}
         />
       )}
@@ -1827,6 +2314,7 @@ interface ConfirmDialogProps {
   confirmLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
+  children?: React.ReactNode;
 }
 
 function ConfirmDialog({
@@ -1835,6 +2323,7 @@ function ConfirmDialog({
   confirmLabel,
   onConfirm,
   onCancel,
+  children,
 }: ConfirmDialogProps) {
   return (
     <div
@@ -1852,6 +2341,7 @@ function ConfirmDialog({
           <h3 className="font-display text-lg font-bold text-[#1E0303]">{title}</h3>
         </div>
         <p className="text-sm leading-6 text-[#523E3A]">{message}</p>
+        {children}
         <div className="flex items-center gap-2.5 pt-2">
           <button
             type="button"

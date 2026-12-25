@@ -15,8 +15,14 @@ import {
   X,
   AlertCircle,
 } from 'lucide-react';
-import type { Product, SearchChannel, SellingMethod } from '../types';
+import type {
+  Product,
+  SearchChannel,
+  SellingMethod,
+  ServerCartValidationResult,
+} from '../types';
 import { formatPrice } from '../utils/storage';
+import { validateCartOnServerAPI } from '../lib/adminSecurityClient';
 import {
   buildShoppingListWhatsAppUrl,
   getEffectiveShoppingUnitPrice,
@@ -119,8 +125,32 @@ export function SmartAssistantWidget({
     },
   ]);
 
+  const [serverCartValidation, setServerCartValidation] =
+    useState<ServerCartValidationResult | null>(null);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const productMap = new Map(products.map((p) => [p.id, p]));
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'list' || shoppingList.length === 0) {
+      if (shoppingList.length === 0) setServerCartValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void validateCartOnServerAPI(shoppingList)
+        .then((res) => {
+          if (!cancelled) setServerCartValidation(res);
+        })
+        .catch(() => {
+          // keep local computation if transient offline error occurs
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, activeTab, shoppingList]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'chat') return;
@@ -714,11 +744,27 @@ export function SmartAssistantWidget({
 
                 {shoppingList.length > 0 && (
                   <div className="border-t border-[#E6DDD5] bg-white p-3.5 space-y-2.5">
-                    {shoppingTotal > 0 && (
+                    {serverCartValidation && serverCartValidation.warnings.length > 0 && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 space-y-0.5">
+                        {serverCartValidation.warnings.slice(0, 3).map((w, idx) => (
+                          <p key={idx}>{w}</p>
+                        ))}
+                      </div>
+                    )}
+                    {(serverCartValidation?.valid
+                      ? serverCartValidation.serverTotal
+                      : shoppingTotal) > 0 && (
                       <div className="flex items-center justify-between text-xs sm:text-sm">
-                        <span className="font-semibold text-[#523E3A]">الإجمالي التقريبي للمتبقي:</span>
+                        <span className="font-semibold text-[#523E3A]">
+                          الإجمالي {serverCartValidation?.valid ? 'المعتمد' : 'التقريبي'} للمتبقي:
+                        </span>
                         <span className="font-display text-base font-extrabold text-[#C60000] tabular-nums">
-                          {formatPrice(shoppingTotal)} {currency}
+                          {formatPrice(
+                            serverCartValidation?.valid
+                              ? serverCartValidation.serverTotal
+                              : shoppingTotal
+                          )}{' '}
+                          {currency}
                         </span>
                       </div>
                     )}
@@ -728,7 +774,8 @@ export function SmartAssistantWidget({
                           shoppingList,
                           currency,
                           storeName,
-                          productMap
+                          productMap,
+                          serverCartValidation
                         )}
                         target="_blank"
                         rel="noopener noreferrer"

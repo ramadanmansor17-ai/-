@@ -5,7 +5,10 @@ interface NavbarProps {
   activeView: ActiveView;
   storeTab: 'magazine' | 'products';
   hideStoreLinks?: boolean;
+  hideMagazineLink?: boolean;
+  showAdminButton?: boolean;
   isClosedLimitedMode?: boolean;
+  limitedModeLabel?: string;
   onSelectStoreTab: (tab: 'magazine' | 'products') => void;
   onNavigateStore: () => void;
   onOpenAdmin: () => void;
@@ -18,7 +21,10 @@ export function Navbar({
   activeView,
   storeTab,
   hideStoreLinks = false,
+  hideMagazineLink = false,
+  showAdminButton = false,
   isClosedLimitedMode = false,
+  limitedModeLabel = 'العروض الخاصة والخضار والفواكه',
   onSelectStoreTab,
   onNavigateStore,
   onOpenAdmin,
@@ -40,7 +46,7 @@ export function Navbar({
         {/* Zone 2: Clean single-line text nav links (hidden from customers when site is locked) */}
         {!hideStoreLinks && (
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#523E3A]" aria-label="التنقل الرئيسي">
-            {!isClosedLimitedMode && (
+            {!isClosedLimitedMode && !hideMagazineLink && (
               <button
                 type="button"
                 onClick={() => onSelectStoreTab('magazine')}
@@ -66,7 +72,7 @@ export function Navbar({
                   : 'hover:text-[#C60000]'
               }`}
             >
-              {isClosedLimitedMode ? 'العروض الخاصة والخضار والفواكه' : 'المنتجات والأقسام'}
+              {isClosedLimitedMode ? limitedModeLabel : 'المنتجات والأقسام'}
             </button>
             <button
               type="button"
@@ -85,26 +91,28 @@ export function Navbar({
           </nav>
         )}
 
-        {/* Zone 3: Single primary action */}
-        <div className="flex items-center shrink-0">
-          {activeView === 'admin' ? (
-            <button
-              type="button"
-              onClick={onNavigateStore}
-              className="rounded-lg bg-[#2B0404] px-4 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-[#5B0202] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] focus-visible:ring-offset-2"
-            >
-              صفحة الزبائن
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="rounded-lg bg-[#B80000] px-4 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-[#7A0404] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] focus-visible:ring-offset-2"
-            >
-              لوحة الإدارة
-            </button>
-          )}
-        </div>
+        {/* Zone 3: Admin switcher visible only when unlocked or inside admin view (never visible to customers) */}
+        {(activeView === 'admin' || showAdminButton) && (
+          <div className="flex items-center shrink-0">
+            {activeView === 'admin' ? (
+              <button
+                type="button"
+                onClick={onNavigateStore}
+                className="rounded-lg bg-[#2B0404] px-4 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-[#5B0202] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] focus-visible:ring-offset-2"
+              >
+                صفحة الزبائن
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="rounded-lg bg-[#B80000] px-4 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-[#7A0404] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] focus-visible:ring-offset-2"
+              >
+                لوحة الإدارة
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </header>
   );

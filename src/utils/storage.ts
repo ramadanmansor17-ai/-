@@ -13,7 +13,19 @@ import {
   OFFER_FLYERS,
 } from '../data/seed';
 import { getReviewedSellingMethod } from '../data/sellingMethodsSeed';
+import {
+  formatOfferTimeOnlyArabic,
+  hasExplicitOfferTime,
+  parseOfferDateTimeMs,
+  resolveProductOfferBoundary,
+} from './offerTimer';
 import { isValidSellingMethod } from './sellingMethod';
+import {
+  idbSaveCategories,
+  idbSaveFlyers,
+  idbSaveProducts,
+  idbSaveSettings,
+} from '../lib/localIndexedDb';
 
 const STORAGE_KEYS = {
   products: 'emran_mall_products_v8',
@@ -23,11 +35,8 @@ const STORAGE_KEYS = {
   legacyCategoriesV4: 'emran_mall_categories_v4',
   flyers: 'emran_mall_flyers_v2',
   settings: 'emran_mall_settings_v3',
-  adminSession: 'emran_mall_admin_unlocked_v1',
+  pendingCloudSync: 'emran_mall_pending_cloud_sync_v1',
 } as const;
-
-const FIXED_ADMIN_SALT = 'emran-mall-fixed-salt-v1';
-const FIXED_ADMIN_HASH = '681d2eb1a0770a7eb6847a1257a79b6241598601b4d549a92a4177e50e588d3c';
 
 export function generateId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -68,7 +77,18 @@ export function loadProducts(): Product[] {
 }
 
 export function saveProducts(products: Product[]): boolean {
-  return safeWrite(STORAGE_KEYS.products, products);
+  // Always persist the full catalog (including Base64 images) to IndexedDB (hundreds of MB capacity).
+  void idbSaveProducts(products);
+  // Keep localStorage as a fast synchronous warm cache when it fits.
+  const ok = safeWrite(STORAGE_KEYS.products, products);
+  if (ok) return true;
+  // Fallback: write lightweight copy (non-dataURL links kept, huge Base64 stripped) so metadata loads instantly
+  // while IndexedDB restores the full Base64 images right after mount.
+  const lightweight = products.map((p) =>
+    p.imageUrl && p.imageUrl.startsWith('data:') ? { ...p, imageUrl: '' } : p
+  );
+  safeWrite(STORAGE_KEYS.products, lightweight);
+  return true;
 }
 
 function ensureSpecialCategoryFirst(list: Category[]): Category[] {
@@ -133,16 +153,44 @@ export function loadCategories(): Category[] {
 }
 
 export function saveCategories(categories: Category[]): boolean {
+  void idbSaveCategories(categories);
   return safeWrite(STORAGE_KEYS.categories, categories);
 }
 
 export function loadFlyers(): OfferFlyer[] {
   const stored = safeRead<OfferFlyer[] | null>(STORAGE_KEYS.flyers, null);
-  return Array.isArray(stored) && stored.length > 0 ? stored : OFFER_FLYERS;
+  return Array.isArray(stored) ? stored : OFFER_FLYERS;
 }
 
 export function saveFlyers(flyers: OfferFlyer[]): boolean {
-  return safeWrite(STORAGE_KEYS.flyers, flyers);
+  void idbSaveFlyers(flyers);
+  const ok = safeWrite(STORAGE_KEYS.flyers, flyers);
+  if (ok) return true;
+  const lightweight = flyers.map((f) =>
+    f.imageUrl && f.imageUrl.startsWith('data:') ? { ...f, imageUrl: '' } : f
+  );
+  safeWrite(STORAGE_KEYS.flyers, lightweight);
+  return true;
+}
+
+export function getPendingCloudSync(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.pendingCloudSync) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPendingCloudSync(pending: boolean): void {
+  try {
+    if (pending) {
+      localStorage.setItem(STORAGE_KEYS.pendingCloudSync, '1');
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.pendingCloudSync);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function isPrivatePreviewUrl(url?: string): boolean {
@@ -186,40 +234,8 @@ export function loadSettings(): StoreSettings {
 }
 
 export function saveSettings(settings: StoreSettings): boolean {
+  void idbSaveSettings(settings);
   return safeWrite(STORAGE_KEYS.settings, settings);
-}
-
-export function isAdminSessionUnlocked(): boolean {
-  try {
-    return sessionStorage.getItem(STORAGE_KEYS.adminSession) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function setAdminSessionUnlocked(unlocked: boolean): void {
-  try {
-    if (unlocked) {
-      sessionStorage.setItem(STORAGE_KEYS.adminSession, '1');
-    } else {
-      sessionStorage.removeItem(STORAGE_KEYS.adminSession);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const encoded = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', encoded);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-export async function verifyFixedAdminPassword(password: string): Promise<boolean> {
-  const candidate = await sha256Hex(`${FIXED_ADMIN_SALT}:${password.trim()}`);
-  return candidate === FIXED_ADMIN_HASH;
 }
 
 export function getTodayISO(): string {
@@ -230,13 +246,27 @@ export function getTodayISO(): string {
   return `${y}-${m}-${d}`;
 }
 
-export function getProductStatus(product: Product): ProductStatus {
+export function getProductStatus(product: Product, nowMs: number = Date.now()): ProductStatus {
   if (!product.isActive) return 'hidden';
-  const today = getTodayISO();
-  if (product.offerEndDate && product.offerEndDate < today) {
+
+  const endBoundary = resolveProductOfferBoundary(product.offerEndDate, 'end');
+  const startBoundary = resolveProductOfferBoundary(product.offerStartDate, 'start');
+  const endMs = parseOfferDateTimeMs(endBoundary);
+  const startMs = parseOfferDateTimeMs(startBoundary);
+
+  if (endMs !== null && nowMs >= endMs) {
     return 'expired';
   }
-  if (product.offerStartDate && product.offerStartDate > today) {
+  if (startMs !== null && nowMs < startMs) {
+    return 'upcoming';
+  }
+
+  // Fallback for any unexpected legacy date strings
+  const today = getTodayISO();
+  if (!endMs && product.offerEndDate && product.offerEndDate < today) {
+    return 'expired';
+  }
+  if (!startMs && product.offerStartDate && product.offerStartDate > today) {
     return 'upcoming';
   }
   return 'active';
@@ -247,17 +277,30 @@ export function formatPrice(amount: number): string {
   return Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
 }
 
+function extractDateOnlyPart(isoDate?: string): string {
+  if (!isoDate) return '';
+  const trimmed = isoDate.trim();
+  const tIdx = trimmed.indexOf('T');
+  return tIdx >= 0 ? trimmed.slice(0, tIdx) : trimmed;
+}
+
 export function formatArabicDate(isoDate?: string): string {
   if (!isoDate) return '';
-  const parts = isoDate.split('-').map(Number);
+  const datePart = extractDateOnlyPart(isoDate);
+  const parts = datePart.split('-').map(Number);
   if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate;
   const date = new Date(parts[0], parts[1] - 1, parts[2]);
   try {
-    return new Intl.DateTimeFormat('ar-EG', {
+    const formattedDate = new Intl.DateTimeFormat('ar-EG', {
       day: 'numeric',
       month: 'long',
       year: 'numeric',
     }).format(date);
+    if (hasExplicitOfferTime(isoDate)) {
+      const timeLabel = formatOfferTimeOnlyArabic(isoDate);
+      return timeLabel ? `${formattedDate} · ${timeLabel}` : formattedDate;
+    }
+    return formattedDate;
   } catch {
     return isoDate;
   }
@@ -265,14 +308,20 @@ export function formatArabicDate(isoDate?: string): string {
 
 export function formatShortArabicDate(isoDate?: string): string {
   if (!isoDate) return '';
-  const parts = isoDate.split('-').map(Number);
+  const datePart = extractDateOnlyPart(isoDate);
+  const parts = datePart.split('-').map(Number);
   if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate;
   const date = new Date(parts[0], parts[1] - 1, parts[2]);
   try {
-    return new Intl.DateTimeFormat('ar-EG', {
+    const formattedDate = new Intl.DateTimeFormat('ar-EG', {
       day: 'numeric',
       month: 'short',
     }).format(date);
+    if (hasExplicitOfferTime(isoDate)) {
+      const timeLabel = formatOfferTimeOnlyArabic(isoDate);
+      return timeLabel ? `${formattedDate} · ${timeLabel}` : formattedDate;
+    }
+    return formattedDate;
   } catch {
     return isoDate;
   }
@@ -357,6 +406,26 @@ export function collectKnownCountLabels(
  * Compresses an uploaded photo from phone gallery/desktop into a crisp WebP/JPEG data URL
  * so images persist reliably inside localStorage.
  */
+const ALLOWED_SAFE_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+const ALLOWED_SAFE_IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
+const MAX_CLIENT_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+export function extractDataUrlMime(
+  dataUrl: string
+): 'image/jpeg' | 'image/png' | 'image/webp' | undefined {
+  const match = dataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,/i);
+  if (!match) return undefined;
+  const sub = match[1].toLowerCase();
+  if (sub === 'png') return 'image/png';
+  if (sub === 'webp') return 'image/webp';
+  return 'image/jpeg';
+}
+
 export function compressImageFile(
   file: File,
   maxDimension = 1080,
@@ -364,8 +433,18 @@ export function compressImageFile(
   maxDataUrlLength = 285000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (!file.type.startsWith('image/')) {
-      reject(new Error('يرجى اختيار ملف صورة صالح (JPG أو PNG أو WebP).'));
+    const mime = (file.type || '').toLowerCase();
+    const lowerName = (file.name || '').toLowerCase();
+    const isBlockedExt = /\.(svg|html?|php|phtml|js|mjs|cjs|exe|dll|bat|cmd|sh)$/i.test(lowerName);
+    const hasAllowedMime = ALLOWED_SAFE_IMAGE_MIMES.has(mime);
+    const hasAllowedExtWhenMimeEmpty = mime === '' && ALLOWED_SAFE_IMAGE_EXT.test(lowerName);
+
+    if (isBlockedExt || (!hasAllowedMime && !hasAllowedExtWhenMimeEmpty)) {
+      reject(new Error('يُسمح فقط برفع صور آمنة بصيغة JPG أو PNG أو WebP.'));
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_CLIENT_UPLOAD_BYTES) {
+      reject(new Error('حجم الصورة يتجاوز الحد الأقصى المسموح به (5 ميجابايت).'));
       return;
     }
 
@@ -374,9 +453,13 @@ export function compressImageFile(
     reader.onload = () => {
       const src = reader.result as string;
       const img = new Image();
-      img.onerror = () => reject(new Error('تعذر معالجة ملف الصورة.'));
+      img.onerror = () => reject(new Error('تعذر معالجة ملف الصورة. تأكد من أنها بصيغة JPG أو PNG أو WebP.'));
       img.onload = () => {
-        const renderAt = (maxDim: number, q: number): string => {
+        const renderAt = (
+          maxDim: number,
+          q: number,
+          format: 'webp' | 'jpeg' = 'webp'
+        ): string => {
           let { width, height } = img;
           if (width > maxDim || height > maxDim) {
             if (width >= height) {
@@ -387,6 +470,8 @@ export function compressImageFile(
               height = maxDim;
             }
           }
+          width = Math.max(1, width);
+          height = Math.max(1, height);
           const canvas = document.createElement('canvas');
           canvas.width = width;
           canvas.height = height;
@@ -400,24 +485,35 @@ export function compressImageFile(
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
 
-          const webp = canvas.toDataURL('image/webp', q);
-          return webp.startsWith('data:image/webp')
-            ? webp
-            : canvas.toDataURL('image/jpeg', q);
+          if (format === 'webp') {
+            const webp = canvas.toDataURL('image/webp', q);
+            if (webp.startsWith('data:image/webp')) {
+              return webp;
+            }
+          }
+          return canvas.toDataURL('image/jpeg', q);
         };
 
         try {
-          let result = renderAt(maxDimension, quality);
+          let result = renderAt(maxDimension, quality, 'webp');
           let currentQuality = quality;
           let currentDim = maxDimension;
-          // Preserve maximum crispness while staying safely below the cloud field limit
-          while (result.length > maxDataUrlLength && (currentQuality > 0.6 || currentDim > 800)) {
-            if (currentQuality > 0.62) {
-              currentQuality = Math.max(0.58, Number((currentQuality - 0.08).toFixed(2)));
+          // Preserve maximum crispness while guaranteeing the result stays under the cloud limit
+          while (result.length > maxDataUrlLength && (currentQuality > 0.46 || currentDim > 480)) {
+            if (currentQuality > 0.56) {
+              currentQuality = Math.max(0.5, Number((currentQuality - 0.08).toFixed(2)));
+            } else if (currentDim > 480) {
+              currentDim = Math.max(480, Math.round(currentDim * 0.82));
             } else {
-              currentDim = Math.max(760, Math.round(currentDim * 0.85));
+              currentQuality = Math.max(0.42, Number((currentQuality - 0.06).toFixed(2)));
             }
-            result = renderAt(currentDim, currentQuality);
+            const nextWebp = renderAt(currentDim, currentQuality, 'webp');
+            const nextJpeg = renderAt(currentDim, currentQuality, 'jpeg');
+            result = nextJpeg.length < nextWebp.length ? nextJpeg : nextWebp;
+          }
+          if (result.length > maxDataUrlLength) {
+            reject(new Error('الصورة كثيرة التفاصيل وحجمها لا يزال أكبر من الحد المسموح. جرّب صورة أصغر أو لقطة شاشة أوضح.'));
+            return;
           }
           resolve(result);
         } catch (err) {

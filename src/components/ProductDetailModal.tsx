@@ -26,6 +26,7 @@ import {
   validateQuantityForMethod,
 } from '../utils/sellingMethod';
 import { ProductImage } from './ProductImage';
+import { ProductOfferCountdown } from './OfferCountdown';
 
 interface ProductDetailModalProps {
   product: Product | null;
@@ -302,6 +303,16 @@ export function ProductDetailModal({
               </div>
             )}
           </div>
+
+          {/* Per-Product Live Offer Countdown */}
+          {(product.offerEndDate || product.offerStartDate) && (
+            <ProductOfferCountdown
+              offerStartDate={product.offerStartDate}
+              offerEndDate={product.offerEndDate}
+              variant="detail"
+              className="mb-5"
+            />
+          )}
 
           {/* Exclusive Branch Warning Callout */}
           {exclusiveBranches.length > 0 && (

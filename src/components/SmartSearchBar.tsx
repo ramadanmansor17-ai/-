@@ -564,7 +564,7 @@ export function SmartSearchBar({
       <input
         ref={cameraInputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         capture="environment"
         onChange={handleImageFileSelected}
         className="hidden"
@@ -572,7 +572,7 @@ export function SmartSearchBar({
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         onChange={handleImageFileSelected}
         className="hidden"
       />

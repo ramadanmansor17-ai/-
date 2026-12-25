@@ -22,6 +22,8 @@ import {
   SlidersHorizontal,
   Heart,
   RotateCcw,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type {
   ActiveView,
@@ -39,10 +41,9 @@ import { DEFAULT_CATEGORIES, INITIAL_PRODUCTS, OFFER_FLYERS } from './data/seed'
 import { REVIEWED_PRODUCT_SELLING_METHODS } from './data/sellingMethodsSeed';
 import {
   collectKnownBranches,
+  getPendingCloudSync,
   getProductStatus,
   getTodayISO,
-  isAdminSessionUnlocked,
-  isAllowedCategoryWhenClosed,
   loadCategories,
   loadFlyers,
   loadProducts,
@@ -54,36 +55,69 @@ import {
   saveFlyers,
   saveProducts,
   saveSettings,
-  setAdminSessionUnlocked,
+  setPendingCloudSync,
 } from './utils/storage';
-import { formatOfferWindowArabic, getOfferCountdownSnapshot } from './utils/offerTimer';
+import { computeStoreVisibility } from './utils/storeVisibility';
+import {
+  formatOfferWindowArabic,
+  getOfferCountdownSnapshot,
+  getProductOfferCountdownSnapshot,
+} from './utils/offerTimer';
 import { OfferCountdown } from './components/OfferCountdown';
-import { ButtonSnowOverlay, WinterSnowButton } from './components/WinterSnowButton';
+import {
+  ButtonSnowOverlay,
+  FROST_BUTTON_SURFACE_CLASS,
+  IceRefractionOverlay,
+  WinterSnowButton,
+} from './components/WinterSnowButton';
 import { auth, googleProvider, OWNER_EMAIL } from './lib/firebase';
 import {
-  deleteCategoryCloud,
-  deleteProductCloud,
-  deleteProductsBatchCloud,
-  saveCategoriesOrderCloud,
-  saveCategoryCloud,
-  saveFlyerCloud,
-  saveFlyersOrderCloud,
-  saveProductCloud,
-  saveProductsOrderCloud,
-  saveStoreSettingsCloud,
+  executeDeltaSyncPlan,
+  formatCloudSyncErrorArabic,
   subscribeCategories,
   subscribeFlyers,
-  subscribeLimitedCategoriesWhenClosed,
-  subscribeLimitedProductsWhenClosed,
   subscribeProducts,
   subscribeStoreSettings,
-  syncFullCatalogToCloud,
-  updateProductSellingMethodsBatchCloud,
   recordDailyVisit,
   recordProductSearchSelection,
   recordSearchChannelUsage,
   recordSearchQueryStat,
 } from './lib/storeSync';
+import {
+  applySucceededOpsToState,
+  buildBaselineFromCategories,
+  buildBaselineFromFlyers,
+  buildBaselineFromProducts,
+  buildBaselineFromSettings,
+  computeDeltaPlan,
+  loadDeltaSyncState,
+  recordPendingDeletes,
+  removePendingDeletes,
+  saveDeltaSyncState,
+  type DeltaSyncState,
+} from './lib/deltaSync';
+import {
+  cleanupReplacedStorageImages,
+  countBase64Images,
+  getActiveMigrationBackups,
+  markMigrationBackupRolledBack,
+  migrateBase64ImagesGradually,
+  prepareSyncOpsWithStorageUploads,
+} from './lib/imageMigration';
+import { idbLoadFlyers, idbLoadProducts } from './lib/localIndexedDb';
+import {
+  isSeparatedImageProduct,
+  resolveProductImagesWithCache,
+} from './lib/productImages';
+import {
+  getSecurityOverviewAPI,
+  hasInMemoryAdminToken,
+  logoutServerAdminAPI,
+  onAdminSessionInvalidated,
+  pingAdminSessionAPI,
+  recordAdminAuditActionAPI,
+  syncCatalogToSecurityServerAPI,
+} from './lib/adminSecurityClient';
 import {
   EMPTY_SEARCH_FILTERS,
   extractAvailableBrands,
@@ -145,14 +179,21 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [settingsSynced, setSettingsSynced] = useState(false);
+  const [hasCloudSettings, setHasCloudSettings] = useState(false);
+  const [hasPendingCloudSync, setHasPendingCloudSync] = useState<boolean>(() => getPendingCloudSync());
+  const [deltaSyncState, setDeltaSyncState] = useState<DeltaSyncState>(() => loadDeltaSyncState());
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [isMigratingImages, setIsMigratingImages] = useState(false);
+  const [migrationBackupCount, setMigrationBackupCount] = useState(0);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [isConnectingCloud, setIsConnectingCloud] = useState(false);
   const [cloudAuthError, setCloudAuthError] = useState<string | null>(null);
-  const [isSessionUnlocked, setIsSessionUnlocked] = useState<boolean>(() => isAdminSessionUnlocked());
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(
+    () => loadDeltaSyncState().lastError
+  );
+  const [isSessionUnlocked, setIsSessionUnlocked] = useState<boolean>(false);
+  const [securityAlertCount, setSecurityAlertCount] = useState<number>(0);
   const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
-  const [closedModeCategories, setClosedModeCategories] = useState<Category[]>([]);
-  const [closedModeProducts, setClosedModeProducts] = useState<Product[]>([]);
-  const [closedCloudSynced, setClosedCloudSynced] = useState(false);
   const [requestedAdminTab, setRequestedAdminTab] = useState<{
     tab: AdminTab;
     nonce: number;
@@ -161,6 +202,47 @@ export default function App() {
   const cloudCategoryIdsRef = useRef<Set<string>>(new Set());
   const cloudProductIdsRef = useRef<Set<string>>(new Set());
   const cloudFlyerIdsRef = useRef<Set<string>>(new Set());
+  const inFlightSettingsWritesRef = useRef<number>(0);
+  const inFlightCategoryWritesRef = useRef<number>(0);
+  const inFlightProductWritesRef = useRef<number>(0);
+  const inFlightFlyerWritesRef = useRef<number>(0);
+  const localSettingsLockUntilRef = useRef<number>(0);
+  const localCategoryLockUntilRef = useRef<number>(0);
+  const localProductLockUntilRef = useRef<number>(0);
+  const localFlyerLockUntilRef = useRef<number>(0);
+  const deferredCloudSettingsRef = useRef<StoreSettings | null>(null);
+  const deferredCloudCategoriesRef = useRef<Category[] | null>(null);
+  const deferredCloudProductsRef = useRef<Product[] | null>(null);
+  const deferredCloudFlyersRef = useRef<OfferFlyer[] | null>(null);
+  const settingsFlushTimerRef = useRef<number | null>(null);
+  const categoriesFlushTimerRef = useRef<number | null>(null);
+  const productsFlushTimerRef = useRef<number | null>(null);
+  const flyersFlushTimerRef = useRef<number | null>(null);
+  const productsRef = useRef<Product[]>(products);
+  const categoriesRef = useRef<Category[]>(categories);
+  const flyersRef = useRef<OfferFlyer[]>(flyers);
+  const settingsRef = useRef<StoreSettings>(settings);
+  productsRef.current = products;
+  categoriesRef.current = categories;
+  flyersRef.current = flyers;
+  settingsRef.current = settings;
+  const hasCloudSettingsRef = useRef<boolean>(false);
+  const isAdminWithPendingSyncRef = useRef<boolean>(false);
+  const deltaSyncStateRef = useRef<DeltaSyncState>(deltaSyncState);
+  deltaSyncStateRef.current = deltaSyncState;
+  const lastActivityMsRef = useRef<number>(Date.now());
+  const lastPingMsRef = useRef<number>(0);
+
+  const updateDeltaSyncState = useCallback(
+    (updater: (prev: DeltaSyncState) => DeltaSyncState) => {
+      const next = updater(deltaSyncStateRef.current);
+      if (next === deltaSyncStateRef.current) return;
+      deltaSyncStateRef.current = next;
+      saveDeltaSyncState(next);
+      setDeltaSyncState(next);
+    },
+    []
+  );
 
   const isCloudAdmin = Boolean(
     authReady &&
@@ -168,20 +250,224 @@ export default function App() {
       firebaseUser.emailVerified &&
       firebaseUser.email?.toLowerCase() === OWNER_EMAIL
   );
-  const isAdminUnlocked = isSessionUnlocked;
+  const isAdminUnlocked = isSessionUnlocked && hasInMemoryAdminToken();
+  isAdminWithPendingSyncRef.current =
+    hasPendingCloudSync ||
+    deltaSyncState.failedKeys.length > 0 ||
+    deltaSyncState.pendingDeletes.categories.length > 0 ||
+    deltaSyncState.pendingDeletes.products.length > 0 ||
+    deltaSyncState.pendingDeletes.flyers.length > 0;
 
+  const markPendingCloudSync = useCallback(() => {
+    isAdminWithPendingSyncRef.current = true;
+    setPendingCloudSync(true);
+    setHasPendingCloudSync(true);
+  }, []);
+
+  const clearPendingCloudSync = useCallback(() => {
+    isAdminWithPendingSyncRef.current = false;
+    setPendingCloudSync(false);
+    setHasPendingCloudSync(false);
+    setCloudSyncError(null);
+  }, []);
+
+  const deltaPlan = useMemo(
+    () =>
+      computeDeltaPlan({
+        baseline: deltaSyncState.baseline,
+        settings,
+        categories,
+        products,
+        flyers,
+        pendingDeletes: deltaSyncState.pendingDeletes,
+      }),
+    [
+      deltaSyncState.baseline,
+      deltaSyncState.pendingDeletes,
+      settings,
+      categories,
+      products,
+      flyers,
+    ]
+  );
+
+  const baselineReady =
+    deltaSyncState.baseline.settingsInitialized &&
+    deltaSyncState.baseline.categoriesInitialized &&
+    deltaSyncState.baseline.productsInitialized &&
+    deltaSyncState.baseline.flyersInitialized;
+
+  // Pure-local hygiene: prune local-only IDs from pendingDeletes once that collection's
+  // baseline is initialized, and clear stale pendingCloudSync flag when edits revert to baseline.
+  useEffect(() => {
+    const base = deltaSyncState.baseline;
+    const pd = deltaSyncState.pendingDeletes;
+    const nextCats = base.categoriesInitialized
+      ? pd.categories.filter((id) => Object.prototype.hasOwnProperty.call(base.categories, id))
+      : pd.categories;
+    const nextProds = base.productsInitialized
+      ? pd.products.filter((id) => Object.prototype.hasOwnProperty.call(base.products, id))
+      : pd.products;
+    const nextFlyers = base.flyersInitialized
+      ? pd.flyers.filter((id) => Object.prototype.hasOwnProperty.call(base.flyers, id))
+      : pd.flyers;
+
+    const deletesChanged =
+      nextCats.length !== pd.categories.length ||
+      nextProds.length !== pd.products.length ||
+      nextFlyers.length !== pd.flyers.length;
+
+    if (deletesChanged) {
+      updateDeltaSyncState((prev) => ({
+        ...prev,
+        pendingDeletes: {
+          categories: nextCats,
+          products: nextProds,
+          flyers: nextFlyers,
+        },
+      }));
+      return;
+    }
+
+    if (
+      baselineReady &&
+      !isSyncingCloud &&
+      hasPendingCloudSync &&
+      deltaPlan.counts.totalWrites === 0 &&
+      deltaSyncState.failedKeys.length === 0 &&
+      pd.categories.length === 0 &&
+      pd.products.length === 0 &&
+      pd.flyers.length === 0
+    ) {
+      clearPendingCloudSync();
+    }
+  }, [
+    baselineReady,
+    isSyncingCloud,
+    hasPendingCloudSync,
+    deltaPlan.counts.totalWrites,
+    deltaSyncState.baseline,
+    deltaSyncState.pendingDeletes,
+    deltaSyncState.failedKeys.length,
+    clearPendingCloudSync,
+    updateDeltaSyncState,
+  ]);
+
+  // Hydrate full Base64 images from IndexedDB on mount if localStorage had stripped them due to ~5 MB cap
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const [idbProducts, idbFlyers, backups] = await Promise.all([
+          idbLoadProducts(),
+          idbLoadFlyers(),
+          getActiveMigrationBackups(),
+        ]);
+        if (!active) return;
+        setMigrationBackupCount(backups.length);
+
+        const curProds = productsRef.current;
+        if (idbProducts && idbProducts.length > 0 && curProds.some((p) => !p.imageUrl)) {
+          const byId = new Map(idbProducts.map((p) => [p.id, p]));
+          let restored = false;
+          const merged = curProds.map((p) => {
+            if (!p.imageUrl) {
+              const saved = byId.get(p.id);
+              if (saved?.imageUrl) {
+                restored = true;
+                return { ...p, imageUrl: saved.imageUrl };
+              }
+            }
+            return p;
+          });
+          if (restored) {
+            productsRef.current = merged;
+            setProducts(merged);
+          }
+        }
+
+        const curFlyers = flyersRef.current;
+        if (idbFlyers && idbFlyers.length > 0 && curFlyers.some((f) => !f.imageUrl)) {
+          const byId = new Map(idbFlyers.map((f) => [f.id, f]));
+          let restored = false;
+          const merged = curFlyers.map((f) => {
+            if (!f.imageUrl) {
+              const saved = byId.get(f.id);
+              if (saved?.imageUrl) {
+                restored = true;
+                return { ...f, imageUrl: saved.imageUrl };
+              }
+            }
+            return f;
+          });
+          if (restored) {
+            flyersRef.current = merged;
+            setFlyers(merged);
+          }
+        }
+      } catch {
+        // Ignore IndexedDB unavailability
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const base64ImageStats = useMemo(
+    () => countBase64Images(products, flyers),
+    [products, flyers]
+  );
+
+  const [productScheduleNowMs, setProductScheduleNowMs] = useState<number>(() => Date.now());
   const offerSnapshot = useMemo(
     () => getOfferCountdownSnapshot(settings.offerStartAt, settings.offerEndAt, countdownNowMs),
     [settings.offerStartAt, settings.offerEndAt, countdownNowMs]
   );
   const isOfferCountdownEnded = offerSnapshot.phase === 'ended';
   const isStoreClosed = Boolean(settings.isStoreClosed);
-  const isStoreEffectivelyClosed = isStoreClosed || isOfferCountdownEnded;
   const closedMessage = settings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض';
-  const isClosedLimitedModeForCustomer = isStoreEffectivelyClosed && !isAdminUnlocked;
+
+  const visibility = useMemo(
+    () =>
+      computeStoreVisibility({
+        categories,
+        products,
+        isStoreClosed,
+        isOfferCountdownEnded,
+        isFlyersHidden: settings.isFlyersHidden,
+        isAdminUnlocked,
+        nowMs: productScheduleNowMs,
+      }),
+    [
+      categories,
+      products,
+      isStoreClosed,
+      isOfferCountdownEnded,
+      settings.isFlyersHidden,
+      isAdminUnlocked,
+      productScheduleNowMs,
+    ]
+  );
+  const {
+    isStoreEffectivelyClosed,
+    isFullClosedForCustomer,
+    isClosedScreenForCustomer,
+    isClosedLimitedModeForCustomer,
+    isFlyersHiddenForCustomer,
+    displayCategories,
+    visibleProducts,
+    limitedScopeLabel,
+    limitedScopeLongLabel,
+    previewLimitedHasAnyActive,
+    previewLimitedLongLabel,
+  } = visibility;
 
   const [activeView, setActiveView] = useState<ActiveView>('storefront');
+  const secretAdminTapRef = useRef<{ count: number; lastMs: number }>({ count: 0, lastMs: 0 });
   const [storeTab, setStoreTab] = useState<'magazine' | 'products'>('magazine');
+  const effectiveStoreTab: 'magazine' | 'products' =
+    isClosedLimitedModeForCustomer || isFlyersHiddenForCustomer ? 'products' : storeTab;
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [quickEditProduct, setQuickEditProduct] = useState<Product | null>(null);
@@ -224,18 +510,123 @@ export default function App() {
     setToast({ message, tone });
   }, []);
 
+  const auditAdminAction = useCallback(
+    (params: {
+      action: string;
+      targetId?: string;
+      details: string;
+      previousPrice?: number;
+      nextPrice?: number;
+      severity?: 'info' | 'warning' | 'critical';
+    }) => {
+      if (!hasInMemoryAdminToken()) return;
+      void recordAdminAuditActionAPI({
+        action: params.action,
+        targetId: params.targetId,
+        details: params.details,
+        previousPrice: params.previousPrice,
+        nextPrice: params.nextPrice,
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(null), 3200);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  // Listen for server-side session expiration / 401 invalidation
+  useEffect(() => {
+    onAdminSessionInvalidated((reason) => {
+      setIsSessionUnlocked(false);
+      setSecurityAlertCount(0);
+      setQuickEditProduct(null);
+      setIsReorderMode(false);
+      setIsFlyerReorderMode(false);
+      setEditingFlyerIndex(null);
+      setActiveView('storefront');
+      notify(
+        reason === 'IDLE_TIMEOUT'
+          ? 'تم تسجيل الخروج تلقائياً بعد 15 دقيقة من عدم النشاط لحماية المتجر.'
+          : 'انتهت جلسة الإدارة. يرجى إعادة تسجيل الدخول.',
+        'error'
+      );
+    });
+    return () => onAdminSessionInvalidated(null);
+  }, [notify]);
+
+  // Enforce 15-minute inactivity auto-logout + periodic server keepalive ping
+  useEffect(() => {
+    if (!isAdminUnlocked) return;
+    lastActivityMsRef.current = Date.now();
+    lastPingMsRef.current = Date.now();
+
+    const markActive = () => {
+      const now = Date.now();
+      lastActivityMsRef.current = now;
+      if (now - lastPingMsRef.current >= 120_000) {
+        lastPingMsRef.current = now;
+        void pingAdminSessionAPI();
+      }
+    };
+
+    const events = ['pointerdown', 'keydown', 'scroll', 'touchstart'] as const;
+    events.forEach((evt) => window.addEventListener(evt, markActive, { passive: true }));
+
+    const idleInterval = window.setInterval(() => {
+      const idleMs = Date.now() - lastActivityMsRef.current;
+      if (idleMs >= 15 * 60 * 1000) {
+        void logoutServerAdminAPI();
+        setIsSessionUnlocked(false);
+        setSecurityAlertCount(0);
+        setQuickEditProduct(null);
+        setIsReorderMode(false);
+        setIsFlyerReorderMode(false);
+        setEditingFlyerIndex(null);
+        setActiveView('storefront');
+        notify('تم تسجيل الخروج تلقائياً بعد 15 دقيقة من عدم النشاط.', 'error');
+      }
+    }, 30_000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, markActive));
+      window.clearInterval(idleInterval);
+    };
+  }, [isAdminUnlocked, notify]);
+
+  // Sync authoritative catalog snapshot (without heavy base64 images) & fetch unread security alerts
+  useEffect(() => {
+    if (!isAdminUnlocked) return;
+    const stripDataUrl = (url: string) => (url.startsWith('data:') ? '' : url);
+    void syncCatalogToSecurityServerAPI({
+      categories,
+      products: products.map((p) => ({ ...p, imageUrl: stripDataUrl(p.imageUrl) })),
+      flyers: flyers.map((f) => ({ ...f, imageUrl: stripDataUrl(f.imageUrl) })),
+      settings,
+    });
+  }, [isAdminUnlocked, categories, products, flyers, settings]);
+
+  useEffect(() => {
+    if (!isAdminUnlocked) return;
+    void getSecurityOverviewAPI()
+      .then((overview) => {
+        setSecurityAlertCount(overview.alerts.filter((a) => !a.acknowledged).length);
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, [isAdminUnlocked]);
+
   // Keep latest navigation & overlay state available to the mobile back-button handler
   const navStateRef = useRef({
     activeView,
-    storeTab,
+    storeTab: effectiveStoreTab,
     selectedCategoryId,
     isClosedLimitedModeForCustomer,
+    isClosedScreenForCustomer,
+    isFlyersHiddenForCustomer,
     isQrModalOpen,
     isImageSearchOpen,
     isAssistantOpen,
@@ -246,9 +637,11 @@ export default function App() {
   });
   navStateRef.current = {
     activeView,
-    storeTab,
+    storeTab: effectiveStoreTab,
     selectedCategoryId,
     isClosedLimitedModeForCustomer,
+    isClosedScreenForCustomer,
+    isFlyersHiddenForCustomer,
     isQrModalOpen,
     isImageSearchOpen,
     isAssistantOpen,
@@ -294,11 +687,20 @@ export default function App() {
         setSelectedProduct(null);
       } else if (s.activeView === 'admin') {
         setActiveView('storefront');
-        setStoreTab(s.isClosedLimitedModeForCustomer ? 'products' : 'magazine');
+        setStoreTab(
+          s.isClosedLimitedModeForCustomer || s.isFlyersHiddenForCustomer
+            ? 'products'
+            : 'magazine'
+        );
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (s.storeTab === 'products' && s.selectedCategoryId !== 'all') {
         setSelectedCategoryId('all');
-      } else if (s.storeTab === 'products' && !s.isClosedLimitedModeForCustomer) {
+      } else if (
+        s.storeTab === 'products' &&
+        !s.isClosedLimitedModeForCustomer &&
+        !s.isClosedScreenForCustomer &&
+        !s.isFlyersHiddenForCustomer
+      ) {
         setStoreTab('magazine');
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else {
@@ -349,6 +751,19 @@ export default function App() {
     prevNavDepthRef.current = navDepth;
   }, [navDepth]);
 
+  // Only allowed method to enter Admin: tapping the Emran Mall Hero logo 5 times
+  const handleSecretAdminTap = useCallback(() => {
+    const now = Date.now();
+    const prev = secretAdminTapRef.current;
+    const nextCount = now - prev.lastMs <= 3000 ? prev.count + 1 : 1;
+    secretAdminTapRef.current = { count: nextCount, lastMs: now };
+    if (nextCount >= 5) {
+      secretAdminTapRef.current = { count: 0, lastMs: 0 };
+      setActiveView('admin');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   // Track Firebase Auth readiness for owner verification
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -364,11 +779,104 @@ export default function App() {
     void recordDailyVisit(getTodayISO());
   }, [authReady, isSessionUnlocked, isCloudAdmin]);
 
+  const scheduleDeferredFlush = useCallback(
+    (kind: 'settings' | 'categories' | 'products' | 'flyers', delayMs = 400) => {
+      const timerRef =
+        kind === 'settings'
+          ? settingsFlushTimerRef
+          : kind === 'categories'
+            ? categoriesFlushTimerRef
+            : kind === 'products'
+              ? productsFlushTimerRef
+              : flyersFlushTimerRef;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (isAdminWithPendingSyncRef.current) return;
+        const inFlight =
+          kind === 'settings'
+            ? inFlightSettingsWritesRef.current
+            : kind === 'categories'
+              ? inFlightCategoryWritesRef.current
+              : kind === 'products'
+                ? inFlightProductWritesRef.current
+                : inFlightFlyerWritesRef.current;
+        const lockUntil =
+          kind === 'settings'
+            ? localSettingsLockUntilRef.current
+            : kind === 'categories'
+              ? localCategoryLockUntilRef.current
+              : kind === 'products'
+                ? localProductLockUntilRef.current
+                : localFlyerLockUntilRef.current;
+        if (inFlight > 0) {
+          scheduleDeferredFlush(kind, 500);
+          return;
+        }
+        const remaining = lockUntil - Date.now();
+        if (remaining > 0) {
+          scheduleDeferredFlush(kind, Math.min(2000, remaining + 60));
+          return;
+        }
+        if (kind === 'settings' && deferredCloudSettingsRef.current) {
+          const pending = deferredCloudSettingsRef.current;
+          deferredCloudSettingsRef.current = null;
+          setSettings(pending);
+          saveSettings(pending);
+        } else if (kind === 'categories' && deferredCloudCategoriesRef.current) {
+          const pending = deferredCloudCategoriesRef.current;
+          deferredCloudCategoriesRef.current = null;
+          setCategories(pending);
+          saveCategories(pending);
+        } else if (kind === 'products' && deferredCloudProductsRef.current) {
+          const pending = deferredCloudProductsRef.current;
+          deferredCloudProductsRef.current = null;
+          setProducts(pending);
+          saveProducts(pending);
+        } else if (kind === 'flyers' && deferredCloudFlyersRef.current) {
+          const pending = deferredCloudFlyersRef.current;
+          deferredCloudFlyersRef.current = null;
+          setFlyers(pending);
+          saveFlyers(pending);
+        }
+      }, delayMs);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (settingsFlushTimerRef.current !== null) window.clearTimeout(settingsFlushTimerRef.current);
+      if (categoriesFlushTimerRef.current !== null) window.clearTimeout(categoriesFlushTimerRef.current);
+      if (productsFlushTimerRef.current !== null) window.clearTimeout(productsFlushTimerRef.current);
+      if (flyersFlushTimerRef.current !== null) window.clearTimeout(flyersFlushTimerRef.current);
+    };
+  }, []);
+
   // Real-time public subscription for store lock status & public contact settings
   useEffect(() => {
     const unsubscribe = subscribeStoreSettings(
       (cloudSettings) => {
+        updateDeltaSyncState((prev) => ({
+          ...prev,
+          baseline: buildBaselineFromSettings(prev.baseline, cloudSettings),
+        }));
         if (cloudSettings) {
+          hasCloudSettingsRef.current = true;
+          setHasCloudSettings(true);
+          if (isAdminWithPendingSyncRef.current) {
+            setSettingsSynced(true);
+            return;
+          }
+          if (inFlightSettingsWritesRef.current > 0 || Date.now() < localSettingsLockUntilRef.current) {
+            deferredCloudSettingsRef.current = cloudSettings;
+            scheduleDeferredFlush('settings', 600);
+            setSettingsSynced(true);
+            return;
+          }
+          deferredCloudSettingsRef.current = null;
           setSettings(cloudSettings);
           saveSettings(cloudSettings);
         }
@@ -379,13 +887,16 @@ export default function App() {
       }
     );
     return unsubscribe;
-  }, []);
+  }, [scheduleDeferredFlush, updateDeltaSyncState]);
 
   // Automatically transition storefront to closed mode the instant the offer countdown finishes
   useEffect(() => {
-    const snap = getOfferCountdownSnapshot(settings.offerStartAt, settings.offerEndAt);
+    const realNow = Date.now();
+    const snap = getOfferCountdownSnapshot(settings.offerStartAt, settings.offerEndAt, realNow);
     if (snap.phase === 'unscheduled' || snap.phase === 'ended') {
-      setCountdownNowMs(Date.now());
+      if (offerSnapshot.phase !== snap.phase) {
+        setCountdownNowMs(realNow);
+      }
       return;
     }
     const nextDelay =
@@ -405,99 +916,163 @@ export default function App() {
       window.removeEventListener('focus', syncClock);
       document.removeEventListener('visibilitychange', syncClock);
     };
-  }, [settings.offerStartAt, settings.offerEndAt, countdownNowMs]);
+  }, [settings.offerStartAt, settings.offerEndAt, countdownNowMs, offerSnapshot.phase]);
+
+  // Automatically hide/show individual products when their own offer start/end time is reached
+  useEffect(() => {
+    const realNow = Date.now();
+    let earliestDelta = Number.POSITIVE_INFINITY;
+
+    for (const p of products) {
+      if (!p.isActive) continue;
+      if (!p.offerStartDate && !p.offerEndDate) continue;
+      const snap = getProductOfferCountdownSnapshot(p.offerStartDate, p.offerEndDate, realNow);
+      if (snap.phase === 'upcoming' && snap.startMs !== null) {
+        earliestDelta = Math.min(earliestDelta, Math.max(250, snap.startMs - realNow + 50));
+      } else if (snap.phase === 'active' && snap.endMs !== null) {
+        earliestDelta = Math.min(earliestDelta, Math.max(250, snap.endMs - realNow + 50));
+      }
+    }
+
+    if (!Number.isFinite(earliestDelta)) return;
+
+    const timer = window.setTimeout(() => {
+      setProductScheduleNowMs(Date.now());
+    }, Math.min(earliestDelta, 3_600_000));
+
+    const syncProductClock = () => {
+      if (!document.hidden) setProductScheduleNowMs(Date.now());
+    };
+    window.addEventListener('focus', syncProductClock);
+    document.addEventListener('visibilitychange', syncProductClock);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', syncProductClock);
+      document.removeEventListener('visibilitychange', syncProductClock);
+    };
+  }, [products, productScheduleNowMs]);
 
   // Real-time catalog subscriptions:
   // - Open store or Cloud Admin: full catalog + magazine flyers
-  // - Closed store for public visitors: ONLY Special Offers & Vegetables & Fruits (flyers stay unsubscribed)
+  // - Manually closed store for public visitors: all catalog collections are locked in Firestore
   const shouldSubscribeFullCatalog = settingsSynced && (!settings.isStoreClosed || isCloudAdmin);
   useEffect(() => {
-    if (!settingsSynced) return;
+    if (!settingsSynced || !shouldSubscribeFullCatalog) return;
 
-    if (shouldSubscribeFullCatalog) {
-      setClosedCloudSynced(false);
-      const unsubCategories = subscribeCategories((cloudCategories) => {
+    const handleRealtimeError = (err: unknown) => {
+      if (isAdminUnlocked) {
+        notify(formatCloudSyncErrorArabic(err), 'error');
+      }
+    };
+
+    const unsubCategories = subscribeCategories(
+      (cloudCategories, sortOrders) => {
         cloudCategoryIdsRef.current = new Set(cloudCategories.map((c) => c.id));
-        if (cloudCategories.length > 0) {
-          const specialDef = DEFAULT_CATEGORIES.find((c) => c.id === 'cat-special');
-          const hasSpecial =
-            !specialDef ||
-            cloudCategories.some(
-              (c) => c.id === specialDef.id || c.name.trim() === specialDef.name.trim()
-            );
-          const merged = hasSpecial || !specialDef ? cloudCategories : [specialDef, ...cloudCategories];
-          setCategories(merged);
-          saveCategories(merged);
+        updateDeltaSyncState((prev) => ({
+          ...prev,
+          baseline: buildBaselineFromCategories(prev.baseline, cloudCategories, sortOrders),
+        }));
+        if (isAdminWithPendingSyncRef.current) return;
+        if (cloudCategories.length > 0 || hasCloudSettingsRef.current || hasCloudSettings) {
+          if (inFlightCategoryWritesRef.current > 0 || Date.now() < localCategoryLockUntilRef.current) {
+            deferredCloudCategoriesRef.current = cloudCategories;
+            scheduleDeferredFlush('categories', 600);
+            return;
+          }
+          deferredCloudCategoriesRef.current = null;
+          setCategories(cloudCategories);
+          saveCategories(cloudCategories);
         }
-      });
+      },
+      undefined,
+      handleRealtimeError
+    );
 
-      const unsubProducts = subscribeProducts((cloudProducts) => {
+    const unsubProducts = subscribeProducts(
+      (cloudProducts, sortOrders) => {
         cloudProductIdsRef.current = new Set(cloudProducts.map((p) => p.id));
-        if (cloudProducts.length > 0) {
-          setProducts(cloudProducts);
-          saveProducts(cloudProducts);
+        updateDeltaSyncState((prev) => ({
+          ...prev,
+          baseline: buildBaselineFromProducts(prev.baseline, cloudProducts, sortOrders),
+        }));
+        if (isAdminWithPendingSyncRef.current) return;
+        if (cloudProducts.length > 0 || hasCloudSettingsRef.current || hasCloudSettings) {
+          if (inFlightProductWritesRef.current > 0 || Date.now() < localProductLockUntilRef.current) {
+            deferredCloudProductsRef.current = cloudProducts;
+            scheduleDeferredFlush('products', 600);
+            return;
+          }
+          deferredCloudProductsRef.current = null;
+          if (cloudProducts.some(isSeparatedImageProduct)) {
+            // Hydrate separated /productImages docs through IndexedDB cache (0 extra reads on cache hit)
+            void resolveProductImagesWithCache(cloudProducts).then(({ products: hydrated }) => {
+              if (isAdminWithPendingSyncRef.current) return;
+              if (inFlightProductWritesRef.current > 0 || Date.now() < localProductLockUntilRef.current) {
+                deferredCloudProductsRef.current = hydrated;
+                scheduleDeferredFlush('products', 600);
+                return;
+              }
+              setProducts(hydrated);
+              saveProducts(hydrated);
+            });
+          } else {
+            setProducts(cloudProducts);
+            saveProducts(cloudProducts);
+          }
         }
-      });
+      },
+      undefined,
+      handleRealtimeError
+    );
 
-      const unsubFlyers = subscribeFlyers((cloudFlyers) => {
+    const unsubFlyers = subscribeFlyers(
+      (cloudFlyers, sortOrders) => {
         cloudFlyerIdsRef.current = new Set(cloudFlyers.map((f) => f.id));
-        if (cloudFlyers.length > 0) {
+        updateDeltaSyncState((prev) => ({
+          ...prev,
+          baseline: buildBaselineFromFlyers(prev.baseline, cloudFlyers, sortOrders),
+        }));
+        if (isAdminWithPendingSyncRef.current) return;
+        if (cloudFlyers.length > 0 || hasCloudSettingsRef.current || hasCloudSettings) {
+          if (inFlightFlyerWritesRef.current > 0 || Date.now() < localFlyerLockUntilRef.current) {
+            deferredCloudFlyersRef.current = cloudFlyers;
+            scheduleDeferredFlush('flyers', 600);
+            return;
+          }
+          deferredCloudFlyersRef.current = null;
           setFlyers(cloudFlyers);
           saveFlyers(cloudFlyers);
         }
-      });
-
-      return () => {
-        unsubCategories();
-        unsubProducts();
-        unsubFlyers();
-      };
-    }
-
-    // Store is locked in Firestore and viewer is not Google-authenticated Cloud Admin:
-    // subscribe ONLY to Special Offers & Vegetables & Fruits without overwriting local full backup.
-    let catsLoaded = false;
-    let prodsLoaded = false;
-    const markSynced = () => {
-      if (catsLoaded && prodsLoaded) setClosedCloudSynced(true);
-    };
-
-    const unsubLimitedCats = subscribeLimitedCategoriesWhenClosed(
-      (cloudCats) => {
-        catsLoaded = true;
-        setClosedModeCategories(cloudCats);
-        markSynced();
       },
-      () => {
-        catsLoaded = true;
-        markSynced();
-      }
-    );
-
-    const unsubLimitedProds = subscribeLimitedProductsWhenClosed(
-      (cloudProds) => {
-        prodsLoaded = true;
-        setClosedModeProducts(cloudProds);
-        markSynced();
-      },
-      () => {
-        prodsLoaded = true;
-        markSynced();
-      }
+      undefined,
+      handleRealtimeError
     );
 
     return () => {
-      unsubLimitedCats();
-      unsubLimitedProds();
+      unsubCategories();
+      unsubProducts();
+      unsubFlyers();
     };
-  }, [settingsSynced, shouldSubscribeFullCatalog]);
+  }, [settingsSynced, shouldSubscribeFullCatalog, hasCloudSettings, isAdminUnlocked, notify, scheduleDeferredFlush, updateDeltaSyncState]);
+
+  // Close flyer modals cleanly if flyers are deleted or out of bounds
+  useEffect(() => {
+    if (activeFlyerIndex !== null && (flyers.length === 0 || activeFlyerIndex >= flyers.length)) {
+      setActiveFlyerIndex(null);
+    }
+    if (editingFlyerIndex !== null && (flyers.length === 0 || editingFlyerIndex >= flyers.length)) {
+      setEditingFlyerIndex(null);
+    }
+  }, [flyers.length, activeFlyerIndex, editingFlyerIndex]);
 
   // Keyboard navigation for the full-screen posters lightbox
   useEffect(() => {
-    if (activeFlyerIndex === null) return;
+    if (activeFlyerIndex === null || flyers.length === 0) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
+      if (flyers.length === 0) return;
       if (e.key === 'Escape') {
         setActiveFlyerIndex(null);
       } else if (e.key === 'ArrowLeft') {
@@ -517,25 +1092,29 @@ export default function App() {
     };
   }, [activeFlyerIndex, flyers.length]);
 
-  // Persist changes safely to localStorage
+  // Persist changes safely to localStorage and keep synchronous refs up to date
   const commitProducts = useCallback(
-    (next: Product[]) => {
+    (next: Product[]): boolean => {
+      productsRef.current = next;
       setProducts(next);
       const ok = saveProducts(next);
       if (!ok) {
         notify('امتلأت مساحة التخزين المحلية. يرجى تصدير نسخة احتياطية أو تقليل حجم الصور.', 'error');
       }
+      return ok;
     },
     [notify]
   );
 
   const commitCategories = useCallback((next: Category[]) => {
+    categoriesRef.current = next;
     setCategories(next);
     saveCategories(next);
   }, []);
 
   const commitFlyers = useCallback(
     (next: OfferFlyer[]) => {
+      flyersRef.current = next;
       setFlyers(next);
       const ok = saveFlyers(next);
       if (!ok) {
@@ -546,46 +1125,19 @@ export default function App() {
   );
 
   const commitSettings = useCallback(
-    (next: StoreSettings, onCloudSuccessMessage?: string) => {
+    (next: StoreSettings, onLocalSuccessMessage?: string) => {
+      settingsRef.current = next;
       setSettings(next);
       saveSettings(next);
-      if (isCloudAdmin) {
-        void saveStoreSettingsCloud(next)
-          .then(() => {
-            if (onCloudSuccessMessage) notify(onCloudSuccessMessage);
-          })
-          .catch(() => {
-            notify('تعذّر حفظ حالة الموقع على السحابة. يرجى التحقق من الاتصال وإعادة المحاولة.', 'error');
-          });
-      } else if (onCloudSuccessMessage) {
-        notify('اضغط «ربط حساب Google للمالك» أعلى لوحة الإدارة ليصل القفل لكل الزبائن.', 'error');
+      markPendingCloudSync();
+      if (onLocalSuccessMessage) {
+        notify(onLocalSuccessMessage);
       }
     },
-    [isCloudAdmin, notify]
+    [notify, markPendingCloudSync]
   );
 
-  const allowedClosedCategories = useMemo(
-    () => categories.filter((c) => isAllowedCategoryWhenClosed(c)),
-    [categories]
-  );
-
-  const displayCategories = useMemo(() => {
-    if (!isClosedLimitedModeForCustomer) return categories;
-    if (isStoreClosed && !isCloudAdmin && closedCloudSynced) {
-      return closedModeCategories.length > 0 ? closedModeCategories : allowedClosedCategories;
-    }
-    return allowedClosedCategories;
-  }, [
-    isClosedLimitedModeForCustomer,
-    categories,
-    isStoreClosed,
-    isCloudAdmin,
-    closedCloudSynced,
-    closedModeCategories,
-    allowedClosedCategories,
-  ]);
-
-  const allowedClosedCategoryIdSet = useMemo(
+  const displayCategoryIdSet = useMemo(
     () => new Set(displayCategories.map((c) => c.id)),
     [displayCategories]
   );
@@ -596,23 +1148,19 @@ export default function App() {
     return map;
   }, [displayCategories]);
 
-  const sourceProductsForCustomer = useMemo(() => {
-    if (isClosedLimitedModeForCustomer && isStoreClosed && !isCloudAdmin && closedCloudSynced) {
-      return closedModeProducts;
-    }
-    return products;
-  }, [
-    isClosedLimitedModeForCustomer,
-    isStoreClosed,
-    isCloudAdmin,
-    closedCloudSynced,
-    closedModeProducts,
-    products,
-  ]);
-
   const knownBranches = useMemo(
-    () => collectKnownBranches(settings.branches, sourceProductsForCustomer),
-    [settings.branches, sourceProductsForCustomer]
+    () =>
+      collectKnownBranches(
+        settings.branches,
+        isClosedScreenForCustomer ? [] : isClosedLimitedModeForCustomer ? visibleProducts : products
+      ),
+    [
+      settings.branches,
+      isClosedScreenForCustomer,
+      isClosedLimitedModeForCustomer,
+      visibleProducts,
+      products,
+    ]
   );
 
   const savedCountLabels = useMemo(
@@ -653,31 +1201,52 @@ export default function App() {
     [settings.offerStartAt, settings.offerEndAt]
   );
 
-  // Customer-facing visible products (auto-hides inactive, expired, upcoming, and — when closed — anything outside Special Offers & Produce)
-  const visibleProducts = useMemo(() => {
-    return sourceProductsForCustomer.filter((p) => {
-      if (getProductStatus(p) !== 'active') return false;
-      if (isClosedLimitedModeForCustomer) {
-        return allowedClosedCategoryIdSet.has(p.categoryId);
-      }
-      return true;
-    });
-  }, [sourceProductsForCustomer, isClosedLimitedModeForCustomer, allowedClosedCategoryIdSet]);
-
-  // Ensure customers in closed mode are immediately scoped to Products (no Magazine/hidden category/hidden modal)
+  // Close storefront modals/filters when full lock or empty countdown state is active for customers
   useEffect(() => {
-    if (!isClosedLimitedModeForCustomer) return;
-    setStoreTab('products');
+    if (!isClosedScreenForCustomer) return;
+    setSelectedProduct(null);
     setActiveFlyerIndex(null);
     setLastImageSearch(null);
+    setIsImageSearchOpen(false);
+    setIsAssistantOpen(false);
     setOnlySpecial(false);
-    if (selectedCategoryId !== 'all' && !allowedClosedCategoryIdSet.has(selectedCategoryId)) {
+    setSelectedCategoryId('all');
+  }, [isClosedScreenForCustomer]);
+
+  // Ensure customers in countdown limited mode or hidden-magazine/category states are scoped properly
+  useEffect(() => {
+    if (isClosedLimitedModeForCustomer) {
+      if (storeTab !== 'products') setStoreTab('products');
+      if (activeFlyerIndex !== null) setActiveFlyerIndex(null);
+      if (lastImageSearch !== null) setLastImageSearch(null);
+      if (onlySpecial) setOnlySpecial(false);
+    }
+    if (isFlyersHiddenForCustomer) {
+      if (storeTab !== 'products') setStoreTab('products');
+      if (activeFlyerIndex !== null) setActiveFlyerIndex(null);
+    }
+    if (!isAdminUnlocked && selectedCategoryId !== 'all' && !displayCategoryIdSet.has(selectedCategoryId)) {
       setSelectedCategoryId('all');
     }
-    if (selectedProduct && !allowedClosedCategoryIdSet.has(selectedProduct.categoryId)) {
+    if (
+      !isAdminUnlocked &&
+      selectedProduct &&
+      !displayCategoryIdSet.has(selectedProduct.categoryId)
+    ) {
       setSelectedProduct(null);
     }
-  }, [isClosedLimitedModeForCustomer, allowedClosedCategoryIdSet, selectedCategoryId, selectedProduct]);
+  }, [
+    isAdminUnlocked,
+    isClosedLimitedModeForCustomer,
+    isFlyersHiddenForCustomer,
+    displayCategoryIdSet,
+    selectedCategoryId,
+    selectedProduct,
+    storeTab,
+    activeFlyerIndex,
+    lastImageSearch,
+    onlySpecial,
+  ]);
 
   const matchesBranchFilter = useCallback(
     (p: Product) => {
@@ -1112,12 +1681,8 @@ export default function App() {
   }, [visibleProducts, onlySpecial, matchesBranchFilter]);
 
   const hasOutdatedCloudCatalog = useMemo(() => {
-    const hasRemovedLegacy = products.some((p) => LEGACY_REMOVED_IDS.has(p.id));
-    const missingNewEdition =
-      !products.some((p) => p.id === 'prod-lamb-syrian') ||
-      !flyers.some((f) => f.id === 'flyer-meat-syrian');
-    return hasRemovedLegacy || (missingNewEdition && products.length > 0 && cloudProductIdsRef.current.size > 0);
-  }, [products, flyers]);
+    return products.some((p) => LEGACY_REMOVED_IDS.has(p.id));
+  }, [products]);
 
   const shouldGroupByCategory =
     selectedCategoryId === 'all' &&
@@ -1169,7 +1734,19 @@ export default function App() {
   };
 
   const handleSelectStoreTab = (tab: 'magazine' | 'products', shouldScroll = true) => {
-    const resolvedTab = isClosedLimitedModeForCustomer ? 'products' : tab;
+    if (isClosedScreenForCustomer) {
+      if (activeView !== 'storefront') {
+        setActiveView('storefront');
+      }
+      if (shouldScroll) {
+        window.setTimeout(() => {
+          document.getElementById('closed-store-notice')?.scrollIntoView({ behavior: 'smooth' });
+        }, 60);
+      }
+      return;
+    }
+    const resolvedTab =
+      isClosedLimitedModeForCustomer || isFlyersHiddenForCustomer ? 'products' : tab;
     setStoreTab(resolvedTab);
     if (activeView !== 'storefront') {
       setActiveView('storefront');
@@ -1177,7 +1754,11 @@ export default function App() {
     if (shouldScroll) {
       window.setTimeout(() => {
         document
-          .getElementById(isClosedLimitedModeForCustomer ? 'catalog' : 'store-tabs')
+          .getElementById(
+            isClosedLimitedModeForCustomer || isFlyersHiddenForCustomer
+              ? 'catalog'
+              : 'store-tabs'
+          )
           ?.scrollIntoView({ behavior: 'smooth' });
       }, 60);
     }
@@ -1185,18 +1766,30 @@ export default function App() {
 
   // Admin handlers
   const handleSaveProduct = (product: Product) => {
-    const exists = products.some((p) => p.id === product.id);
+    const currentProducts = productsRef.current;
+    const currentSettings = settingsRef.current;
+    const prevProduct = currentProducts.find((p) => p.id === product.id);
+    const exists = Boolean(prevProduct);
     const next = exists
-      ? products.map((p) => (p.id === product.id ? product : p))
-      : [product, ...products];
-    const targetSortOrder = Math.max(0, next.findIndex((p) => p.id === product.id));
-    commitProducts(next);
+      ? currentProducts.map((p) => (p.id === product.id ? product : p))
+      : [product, ...currentProducts];
+    const savedLocally = commitProducts(next);
+
+    auditAdminAction({
+      action: exists ? 'product_updated' : 'product_created',
+      targetId: product.id,
+      previousPrice: prevProduct?.price,
+      nextPrice: product.price,
+      details: exists
+        ? `تعديل المنتج «${product.name}» (السعر: ${product.price} ${currentSettings.currency})`
+        : `إضافة منتج جديد «${product.name}» (السعر: ${product.price} ${currentSettings.currency})`,
+    });
 
     // Remember newly entered branch names & custom count phrases automatically inside settings
-    let nextSettings = settings;
+    let nextSettings = currentSettings;
     let shouldUpdateSettings = false;
     if (product.availableBranches && product.availableBranches.length > 0) {
-      const currentBranches = normalizeBranchList(settings.branches, 20);
+      const currentBranches = normalizeBranchList(currentSettings.branches, 20);
       const mergedBranches = normalizeBranchList(
         [...currentBranches, ...product.availableBranches],
         20
@@ -1208,7 +1801,7 @@ export default function App() {
     }
     const cleanCountLabel = normalizeSellingUnitCountLabel(product.sellingUnitCountLabel);
     if (cleanCountLabel) {
-      const currentLabels = normalizeSavedCountLabels(settings.savedCountLabels, 30);
+      const currentLabels = normalizeSavedCountLabels(currentSettings.savedCountLabels, 30);
       if (!currentLabels.includes(cleanCountLabel)) {
         nextSettings = {
           ...nextSettings,
@@ -1221,176 +1814,258 @@ export default function App() {
       commitSettings(nextSettings);
     }
 
-    if (isCloudAdmin) {
-      if (product.imageUrl.length > 300000) {
-        notify('تم الحفظ محلياً فقط لأن حجم الصورة كبير جداً للسحابة. يرجى اختيار صورة أصغر.', 'error');
-        return;
-      }
-      const catIndex = categories.findIndex((c) => c.id === product.categoryId);
-      const catObj = catIndex >= 0 ? categories[catIndex] : undefined;
-      const categoryToEnsure =
-        catObj && !cloudCategoryIdsRef.current.has(catObj.id)
-          ? { category: catObj, sortOrder: catIndex }
-          : undefined;
-
-      void saveProductCloud(
-        product,
-        targetSortOrder,
-        cloudProductIdsRef.current.has(product.id),
-        categoryToEnsure
-      )
-        .then(() => {
-          cloudProductIdsRef.current.add(product.id);
-          if (catObj) cloudCategoryIdsRef.current.add(catObj.id);
-        })
-        .catch(() => {
-          notify('تعذّر مزامنة المنتج مع السحابة. يرجى المحاولة مرة أخرى.', 'error');
-        });
+    // Cancel any pending delete if the same product ID is re-added locally
+    updateDeltaSyncState((prev) => {
+      const nextDeletes = removePendingDeletes(prev.pendingDeletes, 'products', [product.id]);
+      return nextDeletes === prev.pendingDeletes ? prev : { ...prev, pendingDeletes: nextDeletes };
+    });
+    markPendingCloudSync();
+    if (product.imageUrl.length > 300000) {
+      notify('تم الحفظ محلياً فقط لأن حجم الصورة كبير جداً للسحابة. يرجى اختيار صورة أصغر.', 'error');
+      return;
     }
-    notify(exists ? 'تم حفظ تعديلات المنتج وظهوره للزبائن.' : 'تمت إضافة المنتج ونشره للزبائن.');
+    if (!savedLocally) return;
+    notify(
+      exists
+        ? 'تم حفظ تعديلات المنتج محلياً — اضغط «مزامنة الآن» لإرسالها للسحابة.'
+        : 'تمت إضافة المنتج محلياً — اضغط «مزامنة الآن» لنشره للزبائن.'
+    );
   };
 
   const handleDeleteProduct = (productId: string) => {
-    commitProducts(products.filter((p) => p.id !== productId));
-    if (isCloudAdmin && cloudProductIdsRef.current.has(productId)) {
-      void deleteProductCloud(productId)
-        .then(() => {
-          cloudProductIdsRef.current.delete(productId);
-        })
-        .catch(() => {
-          notify('تعذّر حذف المنتج من السحابة.', 'error');
-        });
-    }
-    notify('تم حذف المنتج.');
+    const currentProducts = productsRef.current;
+    const target = currentProducts.find((p) => p.id === productId);
+    const next = currentProducts.filter((p) => p.id !== productId);
+    commitProducts(next);
+    updateDeltaSyncState((prev) => ({
+      ...prev,
+      pendingDeletes: recordPendingDeletes(prev.pendingDeletes, 'products', [productId]),
+    }));
+    auditAdminAction({
+      action: 'product_deleted',
+      targetId: productId,
+      severity: 'warning',
+      details: `حذف المنتج «${target?.name || productId}» نهائياً.`,
+    });
+    markPendingCloudSync();
+    notify('تم حذف المنتج محلياً — اضغط «مزامنة الآن» لتنفيذ الحذف في السحابة.');
   };
 
   const handleToggleProductActive = (productId: string) => {
-    const target = products.find((p) => p.id === productId);
+    const currentProducts = productsRef.current;
+    const target = currentProducts.find((p) => p.id === productId);
     if (!target) return;
     const updatedProduct: Product = {
       ...target,
       isActive: !target.isActive,
       updatedAt: new Date().toISOString(),
     };
-    const next = products.map((p) => (p.id === productId ? updatedProduct : p));
-    const sortOrder = Math.max(0, next.findIndex((p) => p.id === productId));
+    const next = currentProducts.map((p) => (p.id === productId ? updatedProduct : p));
     commitProducts(next);
-
-    if (isCloudAdmin) {
-      const catIndex = categories.findIndex((c) => c.id === updatedProduct.categoryId);
-      const catObj = catIndex >= 0 ? categories[catIndex] : undefined;
-      const categoryToEnsure =
-        catObj && !cloudCategoryIdsRef.current.has(catObj.id)
-          ? { category: catObj, sortOrder: catIndex }
-          : undefined;
-      void saveProductCloud(
-        updatedProduct,
-        sortOrder,
-        cloudProductIdsRef.current.has(productId),
-        categoryToEnsure
-      ).catch(() => {
-        notify('تعذّر تحديث حالة المنتج على السحابة.', 'error');
-      });
-    }
-    notify('تم تحديث حالة ظهور المنتج.');
+    markPendingCloudSync();
+    notify('تم تحديث حالة ظهور المنتج محلياً — اضغط «مزامنة الآن» لإرسال التغيير للسحابة.');
   };
 
-  const handleDeleteExpiredProducts = () => {
-    const expiredIds = products
+  const handleDeleteExpiredProducts = (includeFlyers = false) => {
+    const currentProducts = productsRef.current;
+    const currentFlyers = flyersRef.current;
+    const expiredIds = currentProducts
       .filter((p) => getProductStatus(p) === 'expired')
       .map((p) => p.id);
-    const next = products.filter((p) => getProductStatus(p) !== 'expired');
+    const next = currentProducts.filter((p) => getProductStatus(p) !== 'expired');
+    const previousFlyerIds = currentFlyers.map((f) => f.id);
     commitProducts(next);
-    if (isCloudAdmin) {
-      const cloudExpired = expiredIds.filter((id) => cloudProductIdsRef.current.has(id));
-      if (cloudExpired.length > 0) {
-        void deleteProductsBatchCloud(cloudExpired)
-          .then(() => {
-            cloudExpired.forEach((id) => cloudProductIdsRef.current.delete(id));
-          })
-          .catch(() => {
-            notify('تعذّر حذف بعض العروض المنتهية من السحابة.', 'error');
-          });
-      }
+    if (includeFlyers) {
+      commitFlyers([]);
     }
-    notify('تم حذف جميع العروض المنتهية.');
+    updateDeltaSyncState((prev) => {
+      let nextDeletes = recordPendingDeletes(prev.pendingDeletes, 'products', expiredIds);
+      if (includeFlyers) {
+        nextDeletes = recordPendingDeletes(nextDeletes, 'flyers', previousFlyerIds);
+      }
+      return { ...prev, pendingDeletes: nextDeletes };
+    });
+    auditAdminAction({
+      action: 'products_delete_expired',
+      severity: 'warning',
+      details: `حذف ${expiredIds.length} عرض منتهي الصلاحية${includeFlyers ? ' مع إفراغ المجلة' : ''}.`,
+    });
+    markPendingCloudSync();
+    notify(
+      includeFlyers
+        ? 'تم حذف العروض المنتهية وإفراغ المجلة محلياً — اضغط «مزامنة الآن» لإرسال الحذف للسحابة.'
+        : 'تم حذف العروض المنتهية محلياً — اضغط «مزامنة الآن» لإرسال الحذف للسحابة.'
+    );
+  };
+
+  const handleRestoreDefaultProducts = () => {
+    const currentCategories = categoriesRef.current;
+    const currentProducts = productsRef.current;
+    const currentFlyers = flyersRef.current;
+    const existingCatIds = new Set(currentCategories.map((c) => c.id));
+    const missingCategories = DEFAULT_CATEGORIES.filter((c) => !existingCatIds.has(c.id));
+    const existingIds = new Set(currentProducts.map((p) => p.id));
+    const missingProducts = INITIAL_PRODUCTS.filter((p) => !existingIds.has(p.id));
+    const existingFlyerIds = new Set(currentFlyers.map((f) => f.id));
+    const missingFlyers = OFFER_FLYERS.filter((f) => !existingFlyerIds.has(f.id));
+
+    if (missingCategories.length === 0 && missingProducts.length === 0 && missingFlyers.length === 0) {
+      notify('جميع الأقسام والعروض الخاصة والأصناف الأساسية موجودة بالفعل.');
+      return;
+    }
+
+    const nextCategories = missingCategories.length > 0 ? [...missingCategories, ...currentCategories] : currentCategories;
+    const nextProducts = missingProducts.length > 0 ? [...currentProducts, ...missingProducts] : currentProducts;
+    const nextFlyers = missingFlyers.length > 0 ? [...currentFlyers, ...missingFlyers] : currentFlyers;
+
+    if (missingCategories.length > 0) commitCategories(nextCategories);
+    if (missingProducts.length > 0) commitProducts(nextProducts);
+    if (missingFlyers.length > 0) commitFlyers(nextFlyers);
+
+    updateDeltaSyncState((prev) => {
+      let nextDeletes = removePendingDeletes(prev.pendingDeletes, 'categories', missingCategories.map((c) => c.id));
+      nextDeletes = removePendingDeletes(nextDeletes, 'products', missingProducts.map((p) => p.id));
+      nextDeletes = removePendingDeletes(nextDeletes, 'flyers', missingFlyers.map((f) => f.id));
+      return nextDeletes === prev.pendingDeletes ? prev : { ...prev, pendingDeletes: nextDeletes };
+    });
+
+    markPendingCloudSync();
+    notify(
+      `تمت الاستعادة محلياً (${missingCategories.length} قسم، ${missingProducts.length} صنف و${missingFlyers.length} صفحة مجلة) — اضغط «مزامنة الآن» لإرسال التغييرات.`
+    );
+  };
+
+  const handleDeleteAllFlyers = () => {
+    const previousFlyerIds = flyersRef.current.map((f) => f.id);
+    commitFlyers([]);
+    updateDeltaSyncState((prev) => ({
+      ...prev,
+      pendingDeletes: recordPendingDeletes(prev.pendingDeletes, 'flyers', previousFlyerIds),
+    }));
+    auditAdminAction({
+      action: 'flyers_delete_all',
+      severity: 'warning',
+      details: `حذف جميع صفحات مجلة العروض (${previousFlyerIds.length} صفحة).`,
+    });
+    markPendingCloudSync();
+    notify('تم حذف المجلة محلياً — اضغط «مزامنة الآن» لتنفيذ الحذف في السحابة.');
+  };
+
+  const handleDeleteAllProducts = () => {
+    const previousProductIds = productsRef.current.map((p) => p.id);
+    commitProducts([]);
+    updateDeltaSyncState((prev) => ({
+      ...prev,
+      pendingDeletes: recordPendingDeletes(prev.pendingDeletes, 'products', previousProductIds),
+    }));
+    auditAdminAction({
+      action: 'products_delete_all',
+      severity: 'warning',
+      details: `حذف جميع المنتجات (${previousProductIds.length} منتج) نهائياً.`,
+    });
+    markPendingCloudSync();
+    notify('تم حذف جميع المنتجات محلياً — اضغط «مزامنة الآن» لتنفيذ الحذف دفعة واحدة في السحابة.');
   };
 
   const handleSaveCategory = (category: Category) => {
-    const exists = categories.some((c) => c.id === category.id);
+    const currentCategories = categoriesRef.current;
+    const exists = currentCategories.some((c) => c.id === category.id);
     const next = exists
-      ? categories.map((c) => (c.id === category.id ? category : c))
-      : [...categories, category];
-    const sortOrder = Math.max(0, next.findIndex((c) => c.id === category.id));
+      ? currentCategories.map((c) => (c.id === category.id ? category : c))
+      : [...currentCategories, category];
     commitCategories(next);
-    if (isCloudAdmin) {
-      void saveCategoryCloud(category, sortOrder)
-        .then(() => {
-          cloudCategoryIdsRef.current.add(category.id);
-        })
-        .catch(() => {
-          notify('تعذّر حفظ القسم على السحابة.', 'error');
-        });
-    }
+    updateDeltaSyncState((prev) => {
+      const nextDeletes = removePendingDeletes(prev.pendingDeletes, 'categories', [category.id]);
+      return nextDeletes === prev.pendingDeletes ? prev : { ...prev, pendingDeletes: nextDeletes };
+    });
+    auditAdminAction({
+      action: exists ? 'category_updated' : 'category_created',
+      targetId: category.id,
+      details: exists ? `تعديل قسم «${category.name}»` : `إضافة قسم جديد «${category.name}»`,
+    });
+    markPendingCloudSync();
+  };
+
+  const handleToggleCategoryHidden = (categoryId: string) => {
+    const currentCategories = categoriesRef.current;
+    const target = currentCategories.find((c) => c.id === categoryId);
+    if (!target) return;
+    const nextHidden = !target.isHidden;
+    const updatedCategory: Category = { ...target, isHidden: nextHidden };
+    const next = currentCategories.map((c) => (c.id === categoryId ? updatedCategory : c));
+    commitCategories(next);
+    markPendingCloudSync();
+    notify(
+      nextHidden
+        ? `تم إخفاء قسم «${target.name}» محلياً — اضغط «مزامنة الآن» لإرسال التغيير.`
+        : `تم إظهار قسم «${target.name}» محلياً — اضغط «مزامنة الآن» لإرسال التغيير.`
+    );
+  };
+
+  const handleToggleFlyersHidden = () => {
+    const currentSettings = settingsRef.current;
+    const nextHidden = !currentSettings.isFlyersHidden;
+    commitSettings(
+      {
+        ...currentSettings,
+        isFlyersHidden: nextHidden,
+      },
+      nextHidden
+        ? 'تم إخفاء مجلة عروض عمران مول محلياً — اضغط «مزامنة الآن» لإرسال التغيير.'
+        : 'تم إظهار مجلة عروض عمران مول محلياً — اضغط «مزامنة الآن» لإرسال التغيير.'
+    );
   };
 
   const handleDeleteCategory = (categoryId: string) => {
-    if (categories.length <= 1) return;
-    const remaining = categories.filter((c) => c.id !== categoryId);
+    const currentCategories = categoriesRef.current;
+    const currentProducts = productsRef.current;
+    if (currentCategories.length <= 1) return;
+    const target = currentCategories.find((c) => c.id === categoryId);
+    const remaining = currentCategories.filter((c) => c.id !== categoryId);
     const fallbackId = remaining[0].id;
     commitCategories(remaining);
-    const updatedProducts = products.map((p) =>
+    const updatedProducts = currentProducts.map((p) =>
       p.categoryId === categoryId ? { ...p, categoryId: fallbackId } : p
     );
     commitProducts(updatedProducts);
     if (selectedCategoryId === categoryId) setSelectedCategoryId('all');
-
-    if (isCloudAdmin) {
-      void (async () => {
-        try {
-          await saveCategoriesOrderCloud(remaining);
-          await saveProductsOrderCloud(updatedProducts);
-          if (cloudCategoryIdsRef.current.has(categoryId)) {
-            await deleteCategoryCloud(categoryId);
-            cloudCategoryIdsRef.current.delete(categoryId);
-          }
-        } catch {
-          notify('تعذّر تحديث الأقسام على السحابة.', 'error');
-        }
-      })();
-    }
-    notify('تم حذف القسم ونقل منتجاته بنجاح.');
+    updateDeltaSyncState((prev) => ({
+      ...prev,
+      pendingDeletes: recordPendingDeletes(prev.pendingDeletes, 'categories', [categoryId]),
+    }));
+    auditAdminAction({
+      action: 'category_deleted',
+      targetId: categoryId,
+      severity: 'warning',
+      details: `حذف قسم «${target?.name || categoryId}» ونقل أصنافه.`,
+    });
+    markPendingCloudSync();
+    notify('تم حذف القسم محلياً — اضغط «مزامنة الآن» لتنفيذ الحذف في السحابة.');
   };
 
   const handleMoveCategory = (categoryId: string, direction: 'prev' | 'next') => {
-    const idx = categories.findIndex((c) => c.id === categoryId);
+    const currentCategories = categoriesRef.current;
+    const idx = currentCategories.findIndex((c) => c.id === categoryId);
     if (idx === -1) return;
     const targetIdx = direction === 'prev' ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= categories.length) return;
-    const next = [...categories];
+    if (targetIdx < 0 || targetIdx >= currentCategories.length) return;
+    const next = [...currentCategories];
     [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
     commitCategories(next);
-    if (isCloudAdmin) {
-      void saveCategoriesOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب الأقسام على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleReorderCategory = (sourceId: string, targetId: string) => {
     if (sourceId === targetId) return;
-    const sourceIdx = categories.findIndex((c) => c.id === sourceId);
-    const targetIdx = categories.findIndex((c) => c.id === targetId);
+    const currentCategories = categoriesRef.current;
+    const sourceIdx = currentCategories.findIndex((c) => c.id === sourceId);
+    const targetIdx = currentCategories.findIndex((c) => c.id === targetId);
     if (sourceIdx === -1 || targetIdx === -1) return;
-    const next = [...categories];
+    const next = [...currentCategories];
     const [moved] = next.splice(sourceIdx, 1);
     next.splice(targetIdx, 0, moved);
     commitCategories(next);
-    if (isCloudAdmin) {
-      void saveCategoriesOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب الأقسام على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleMoveProductRelative = (
@@ -1398,38 +2073,32 @@ export default function App() {
     direction: 'prev' | 'next',
     visibleIds: string[]
   ) => {
+    const currentProducts = productsRef.current;
     const posInVisible = visibleIds.indexOf(productId);
     if (posInVisible === -1) return;
     const neighborPos = direction === 'prev' ? posInVisible - 1 : posInVisible + 1;
     if (neighborPos < 0 || neighborPos >= visibleIds.length) return;
     const neighborId = visibleIds[neighborPos];
-    const idxA = products.findIndex((p) => p.id === productId);
-    const idxB = products.findIndex((p) => p.id === neighborId);
+    const idxA = currentProducts.findIndex((p) => p.id === productId);
+    const idxB = currentProducts.findIndex((p) => p.id === neighborId);
     if (idxA === -1 || idxB === -1) return;
-    const next = [...products];
+    const next = [...currentProducts];
     [next[idxA], next[idxB]] = [next[idxB], next[idxA]];
     commitProducts(next);
-    if (isCloudAdmin) {
-      void saveProductsOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب الأصناف على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleReorderProduct = (sourceId: string, targetId: string) => {
     if (sourceId === targetId) return;
-    const sourceIdx = products.findIndex((p) => p.id === sourceId);
-    const targetIdx = products.findIndex((p) => p.id === targetId);
+    const currentProducts = productsRef.current;
+    const sourceIdx = currentProducts.findIndex((p) => p.id === sourceId);
+    const targetIdx = currentProducts.findIndex((p) => p.id === targetId);
     if (sourceIdx === -1 || targetIdx === -1) return;
-    const next = [...products];
+    const next = [...currentProducts];
     const [moved] = next.splice(sourceIdx, 1);
     next.splice(targetIdx, 0, moved);
     commitProducts(next);
-    if (isCloudAdmin) {
-      void saveProductsOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب الأصناف على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleImportBackup = (data: {
@@ -1437,26 +2106,81 @@ export default function App() {
     products: Product[];
     settings: StoreSettings;
   }) => {
+    const prevProdIds = productsRef.current.map((p) => p.id);
+    const prevCatIds = categoriesRef.current.map((c) => c.id);
+    const nextProdIdSet = new Set(data.products.map((p) => p.id));
+    const nextCatIdSet = new Set(data.categories.map((c) => c.id));
+    const deletedProdIds = prevProdIds.filter((id) => !nextProdIdSet.has(id));
+    const deletedCatIds = prevCatIds.filter((id) => !nextCatIdSet.has(id));
+
     commitCategories(data.categories);
     commitProducts(data.products);
-    commitSettings(data.settings);
-    if (isCloudAdmin) {
-      const nextProdIds = new Set(data.products.map((p) => p.id));
-      const staleProdIds = Array.from(cloudProductIdsRef.current).filter((id) => !nextProdIds.has(id));
-      void syncFullCatalogToCloud(data.settings, data.categories, data.products, flyers, staleProdIds)
-        .then(() => {
-          cloudCategoryIdsRef.current = new Set(data.categories.map((c) => c.id));
-          cloudProductIdsRef.current = nextProdIds;
-          notify('تمت مزامنة النسخة المستوردة مع السحابة.');
-        })
-        .catch(() => {
-          notify('تعذّر رفع النسخة المستوردة للسحابة.', 'error');
-        });
-    }
+    settingsRef.current = data.settings;
+    setSettings(data.settings);
+    saveSettings(data.settings);
+    updateDeltaSyncState((prev) => {
+      let nextDeletes = recordPendingDeletes(prev.pendingDeletes, 'products', deletedProdIds);
+      nextDeletes = recordPendingDeletes(nextDeletes, 'categories', deletedCatIds);
+      nextDeletes = removePendingDeletes(nextDeletes, 'products', data.products.map((p) => p.id));
+      nextDeletes = removePendingDeletes(nextDeletes, 'categories', data.categories.map((c) => c.id));
+      return { ...prev, pendingDeletes: nextDeletes };
+    });
+    auditAdminAction({
+      action: 'catalog_backup_imported',
+      severity: 'warning',
+      details: `استيراد نسخة احتياطية JSON (${data.products.length} منتج، ${data.categories.length} قسم).`,
+    });
+    markPendingCloudSync();
+  };
+
+  const handleRestoreServerBackup = async (snapshot: {
+    categories: Category[];
+    products: Product[];
+    flyers: OfferFlyer[];
+    settings: StoreSettings;
+  }) => {
+    const currentCategories = categoriesRef.current;
+    const currentFlyers = flyersRef.current;
+    const currentSettings = settingsRef.current;
+    const prevProdIds = productsRef.current.map((p) => p.id);
+    const prevFlyerIds = currentFlyers.map((f) => f.id);
+    const nextCats = snapshot.categories.length > 0 ? snapshot.categories : currentCategories;
+    const nextProds = snapshot.products;
+    const nextFlyers = snapshot.flyers.length > 0 ? snapshot.flyers : currentFlyers;
+    const nextSettings = { ...currentSettings, ...snapshot.settings };
+
+    const nextProdIdSet = new Set(nextProds.map((p) => p.id));
+    const nextFlyerIdSet = new Set(nextFlyers.map((f) => f.id));
+
+    commitCategories(nextCats);
+    commitProducts(nextProds);
+    commitFlyers(nextFlyers);
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    saveSettings(nextSettings);
+    updateDeltaSyncState((prev) => {
+      let nextDeletes = recordPendingDeletes(
+        prev.pendingDeletes,
+        'products',
+        prevProdIds.filter((id) => !nextProdIdSet.has(id))
+      );
+      nextDeletes = recordPendingDeletes(
+        nextDeletes,
+        'flyers',
+        prevFlyerIds.filter((id) => !nextFlyerIdSet.has(id))
+      );
+      nextDeletes = removePendingDeletes(nextDeletes, 'products', nextProds.map((p) => p.id));
+      nextDeletes = removePendingDeletes(nextDeletes, 'flyers', nextFlyers.map((f) => f.id));
+      return { ...prev, pendingDeletes: nextDeletes };
+    });
+    markPendingCloudSync();
   };
 
   const handleResetDemoData = () => {
-    const nextCategories = categories.length > 0 ? [...categories] : [...DEFAULT_CATEGORIES];
+    const currentCategories = categoriesRef.current;
+    const prevProdIds = productsRef.current.map((p) => p.id);
+    const prevFlyerIds = flyersRef.current.map((f) => f.id);
+    const nextCategories = currentCategories.length > 0 ? [...currentCategories] : [...DEFAULT_CATEGORIES];
     for (const def of DEFAULT_CATEGORIES) {
       if (!nextCategories.some((c) => c.id === def.id || c.name.trim() === def.name.trim())) {
         if (def.id === 'cat-special') {
@@ -1466,112 +2190,367 @@ export default function App() {
         }
       }
     }
+    const nextProdIdSet = new Set(INITIAL_PRODUCTS.map((p) => p.id));
+    const nextFlyerIdSet = new Set(OFFER_FLYERS.map((f) => f.id));
     commitCategories(nextCategories);
     commitProducts(INITIAL_PRODUCTS);
     commitFlyers(OFFER_FLYERS);
-    if (isCloudAdmin) {
-      const nextProdIds = new Set(INITIAL_PRODUCTS.map((p) => p.id));
-      const nextFlyerIds = new Set(OFFER_FLYERS.map((f) => f.id));
-      const staleProdIds = Array.from(cloudProductIdsRef.current).filter((id) => !nextProdIds.has(id));
-      const staleFlyerIds = Array.from(cloudFlyerIdsRef.current).filter((id) => !nextFlyerIds.has(id));
-      setIsSyncingCloud(true);
-      void syncFullCatalogToCloud(
-        settings,
-        nextCategories,
-        INITIAL_PRODUCTS,
-        OFFER_FLYERS,
-        staleProdIds,
-        staleFlyerIds
-      )
-        .then(() => {
-          cloudCategoryIdsRef.current = new Set(nextCategories.map((c) => c.id));
-          cloudProductIdsRef.current = nextProdIds;
-          cloudFlyerIdsRef.current = nextFlyerIds;
-          notify('تم استبدال العروض القديمة بنشرة 19–20/12 الجديدة (23 صفحة و103 منتج) على السحابة بنجاح.');
-        })
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : '';
-          if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
-            notify('تعذّر الحفظ على السحابة بسبب الصلاحيات. تأكد من ربط حساب Google للمالك ثم حاول مجدداً.', 'error');
-          } else {
-            notify('تم تحديث العروض محلياً، لكن تعذّرت مزامنتها مع السحابة. تحقق من الاتصال وحاول مجدداً.', 'error');
-          }
-        })
-        .finally(() => {
-          setIsSyncingCloud(false);
-        });
-      return;
-    }
-    notify('تم تطبيق العروض محلياً فقط — اربط حساب Google للمالك أعلى لوحة الإدارة ثم اضغط «نشر العروض الجديدة الآن».', 'error');
+    updateDeltaSyncState((prev) => {
+      let nextDeletes = recordPendingDeletes(
+        prev.pendingDeletes,
+        'products',
+        prevProdIds.filter((id) => !nextProdIdSet.has(id))
+      );
+      nextDeletes = recordPendingDeletes(
+        nextDeletes,
+        'flyers',
+        prevFlyerIds.filter((id) => !nextFlyerIdSet.has(id))
+      );
+      nextDeletes = removePendingDeletes(nextDeletes, 'products', INITIAL_PRODUCTS.map((p) => p.id));
+      nextDeletes = removePendingDeletes(nextDeletes, 'flyers', OFFER_FLYERS.map((f) => f.id));
+      return { ...prev, pendingDeletes: nextDeletes };
+    });
+    markPendingCloudSync();
+    notify('تم تطبيق العروض محلياً — اضغط «مزامنة الآن» لإرسال التغييرات فقط إلى السحابة.');
   };
 
-  const handleSyncAllToCloud = async () => {
+  const handleSyncAllToCloud = useCallback(async () => {
     if (!isCloudAdmin) {
-      notify('يرجى تسجيل الدخول بحساب المالك أولاً.', 'error');
+      notify('يرجى ربط حساب Google للمالك أولاً.', 'error');
       return;
     }
+    const plan = computeDeltaPlan({
+      baseline: deltaSyncStateRef.current.baseline,
+      settings: settingsRef.current,
+      categories: categoriesRef.current,
+      products: productsRef.current,
+      flyers: flyersRef.current,
+      pendingDeletes: deltaSyncStateRef.current.pendingDeletes,
+    });
+
+    if (plan.counts.totalWrites === 0) {
+      updateDeltaSyncState((prev) => ({
+        ...prev,
+        failedKeys: [],
+        lastError: null,
+        lastSyncStats: {
+          added: 0,
+          updated: 0,
+          sortOnly: 0,
+          deleted: 0,
+          skipped: plan.counts.skipped,
+          actualWrites: 0,
+          failedCount: 0,
+          syncedAt: new Date().toISOString(),
+        },
+      }));
+      clearPendingCloudSync();
+      notify('لا توجد تغييرات جديدة للمزامنة — جميع البيانات مطابقة للسحابة (0 عملية كتابة).');
+      return;
+    }
+
     setIsSyncingCloud(true);
+    setCloudSyncError(null);
+    inFlightSettingsWritesRef.current += 1;
+    inFlightCategoryWritesRef.current += 1;
+    inFlightProductWritesRef.current += 1;
+    inFlightFlyerWritesRef.current += 1;
+    deferredCloudSettingsRef.current = null;
+    deferredCloudCategoriesRef.current = null;
+    deferredCloudProductsRef.current = null;
+    deferredCloudFlyersRef.current = null;
+
     try {
-      const nextProductIds = new Set(products.map((p) => p.id));
-      const nextFlyerIds = new Set(flyers.map((f) => f.id));
-      const staleProductIds = Array.from(cloudProductIdsRef.current).filter(
-        (id) => !nextProductIds.has(id)
-      );
-      const staleFlyerIds = Array.from(cloudFlyerIdsRef.current).filter(
-        (id) => !nextFlyerIds.has(id)
-      );
-      await syncFullCatalogToCloud(
-        settings,
-        categories,
-        products,
-        flyers,
-        staleProductIds,
-        staleFlyerIds
-      );
-      cloudCategoryIdsRef.current = new Set(categories.map((c) => c.id));
-      cloudProductIdsRef.current = nextProductIds;
-      cloudFlyerIdsRef.current = nextFlyerIds;
-      notify('تم رفع جميع العروض والأقسام والمجلة إلى السحابة بنجاح.');
-    } catch {
-      notify('تعذّر رفع البيانات إلى السحابة. يرجى المحاولة مرة أخرى.', 'error');
+      // Phase 0: Upload any new/changed Base64 images to Firebase Storage first (keeps original if Storage isn't active yet)
+      const prep = await prepareSyncOpsWithStorageUploads(plan.ops);
+      if (prep.storageUnavailableMessage) {
+        setStorageNotice(prep.storageUnavailableMessage);
+      } else {
+        setStorageNotice(null);
+      }
+      if (prep.failedUploadKeys.size > 0) {
+        notify(
+          `تعذر رفع ${prep.failedUploadKeys.size} صورة إلى Storage — ستبقى الصور الأصلية محفوظة محلياً بدون فقدان.`,
+          'error'
+        );
+      }
+
+      const opByKey = new Map(prep.ops.map((o) => [o.key, o]));
+      const preparedPlan = {
+        ...plan,
+        ops: prep.ops,
+        phases: {
+          headers: plan.phases.headers.map((o) => opByKey.get(o.key) ?? o),
+          flyers: plan.phases.flyers.map((o) => opByKey.get(o.key) ?? o),
+          products: plan.phases.products.map((o) => opByKey.get(o.key) ?? o),
+          productDeletes: plan.phases.productDeletes,
+          flyerDeletes: plan.phases.flyerDeletes,
+          categoryDeletes: plan.phases.categoryDeletes,
+        },
+      };
+
+      const result = await executeDeltaSyncPlan(preparedPlan, {
+        onBatchSucceeded: (succeededOps) => {
+          // Update local product/flyer URLs strictly AFTER Firestore commit succeeds
+          const prodUrlUpdates = new Map<string, string>();
+          const flyerUrlUpdates = new Map<string, string>();
+          for (const op of succeededOps) {
+            if (
+              (op.type === 'prod_create' || (op.type === 'prod_update' && !op.skipImageField)) &&
+              !op.product.imageUrl.startsWith('data:')
+            ) {
+              prodUrlUpdates.set(op.id, op.product.imageUrl);
+            } else if (
+              (op.type === 'flyer_create' || (op.type === 'flyer_update' && !op.skipImageField)) &&
+              !op.flyer.imageUrl.startsWith('data:')
+            ) {
+              flyerUrlUpdates.set(op.id, op.flyer.imageUrl);
+            }
+          }
+          if (prodUrlUpdates.size > 0) {
+            const nextProds = productsRef.current.map((p) => {
+              const nextUrl = prodUrlUpdates.get(p.id);
+              return nextUrl && nextUrl !== p.imageUrl ? { ...p, imageUrl: nextUrl } : p;
+            });
+            commitProducts(nextProds);
+          }
+          if (flyerUrlUpdates.size > 0) {
+            const nextFlyers = flyersRef.current.map((f) => {
+              const nextUrl = flyerUrlUpdates.get(f.id);
+              return nextUrl && nextUrl !== f.imageUrl ? { ...f, imageUrl: nextUrl } : f;
+            });
+            commitFlyers(nextFlyers);
+          }
+          updateDeltaSyncState((prev) => applySucceededOpsToState(prev, succeededOps));
+        },
+      });
+
+      // Phase Final: Delete replaced/removed Storage objects STRICTLY AFTER Firestore commit succeeded
+      if (result.succeededOps.length > 0) {
+        void cleanupReplacedStorageImages(
+          result.succeededOps,
+          productsRef.current,
+          flyersRef.current
+        );
+        void getActiveMigrationBackups().then((list) => setMigrationBackupCount(list.length));
+      }
+
+      const failedKeys = result.failedOps.map((op) => op.key);
+      const nextStats = {
+        added: plan.counts.added,
+        updated: plan.counts.updated,
+        sortOnly: plan.counts.sortOnly,
+        deleted: plan.counts.deleted,
+        skipped: plan.counts.skipped,
+        actualWrites: result.actualWrites,
+        failedCount: result.failedOps.length,
+        syncedAt: new Date().toISOString(),
+      };
+
+      updateDeltaSyncState((prev) => ({
+        ...prev,
+        failedKeys,
+        lastError: result.errorMessage ?? null,
+        lastSyncStats: nextStats,
+      }));
+
+      if (result.failedOps.length === 0) {
+        cloudCategoryIdsRef.current = new Set(categoriesRef.current.map((c) => c.id));
+        cloudProductIdsRef.current = new Set(productsRef.current.map((p) => p.id));
+        cloudFlyerIdsRef.current = new Set(flyersRef.current.map((f) => f.id));
+        clearPendingCloudSync();
+        const storagePart =
+          prep.uploadedCount > 0 || prep.reusedCount > 0
+            ? ` • Storage: رفع ${prep.uploadedCount} / معاد استخدام ${prep.reusedCount}`
+            : '';
+        notify(
+          `تمت المزامنة بنجاح: ${result.actualWrites} عملية كتابة فعلية (إضافة ${plan.counts.added} • تعديل ${plan.counts.updated + plan.counts.sortOnly} • حذف ${plan.counts.deleted} • متجاهَل ${plan.counts.skipped})${storagePart}.`
+        );
+      } else {
+        const msg =
+          result.errorMessage ||
+          `فشلت مزامنة ${result.failedOps.length} عناصر — تم الاحتفاظ بها محلياً.`;
+        setCloudSyncError(msg);
+        markPendingCloudSync();
+        notify(
+          result.actualWrites > 0
+            ? `تم إرسال ${result.actualWrites} عملية وبقي ${result.failedOps.length} عنصر معلّق. ${msg}`
+            : msg,
+          'error'
+        );
+        auditAdminAction({
+          action: 'cloud_sync_error',
+          severity: 'warning',
+          details: `فشل ${result.failedOps.length} عناصر في المزامنة: ${msg}`.slice(0, 220),
+        });
+      }
     } finally {
+      inFlightSettingsWritesRef.current = Math.max(0, inFlightSettingsWritesRef.current - 1);
+      inFlightCategoryWritesRef.current = Math.max(0, inFlightCategoryWritesRef.current - 1);
+      inFlightProductWritesRef.current = Math.max(0, inFlightProductWritesRef.current - 1);
+      inFlightFlyerWritesRef.current = Math.max(0, inFlightFlyerWritesRef.current - 1);
+      const settleUntil = Date.now() + 1800;
+      localSettingsLockUntilRef.current = settleUntil;
+      localCategoryLockUntilRef.current = settleUntil;
+      localProductLockUntilRef.current = settleUntil;
+      localFlyerLockUntilRef.current = settleUntil;
+      if (deferredCloudSettingsRef.current) scheduleDeferredFlush('settings', 1860);
+      if (deferredCloudCategoriesRef.current) scheduleDeferredFlush('categories', 1860);
+      if (deferredCloudProductsRef.current) scheduleDeferredFlush('products', 1860);
+      if (deferredCloudFlyersRef.current) scheduleDeferredFlush('flyers', 1860);
       setIsSyncingCloud(false);
     }
-  };
+  }, [
+    isCloudAdmin,
+    notify,
+    clearPendingCloudSync,
+    markPendingCloudSync,
+    auditAdminAction,
+    scheduleDeferredFlush,
+    updateDeltaSyncState,
+    commitProducts,
+    commitFlyers,
+  ]);
+
+  const handleMigrateImagesToStorage = useCallback(async () => {
+    if (!isCloudAdmin) {
+      notify('يرجى ربط حساب Google للمالك أولاً لنقل الصور إلى Firebase Storage.', 'error');
+      return;
+    }
+    if (isMigratingImages || isSyncingCloud) return;
+    setIsMigratingImages(true);
+    setStorageNotice(null);
+    inFlightProductWritesRef.current += 1;
+    inFlightFlyerWritesRef.current += 1;
+    try {
+      const result = await migrateBase64ImagesGradually({
+        products: productsRef.current,
+        flyers: flyersRef.current,
+        batchSize: 3,
+        onItemMigrated: ({ kind, id, newUrl }) => {
+          if (kind === 'products') {
+            const nextProds = productsRef.current.map((p) =>
+              p.id === id ? { ...p, imageUrl: newUrl } : p
+            );
+            commitProducts(nextProds);
+            updateDeltaSyncState((prev) => ({
+              ...prev,
+              baseline: buildBaselineFromProducts(
+                prev.baseline,
+                nextProds,
+                nextProds.map((p, i) => prev.baseline.products[p.id]?.sortOrder ?? i)
+              ),
+            }));
+          } else {
+            const nextFlyers = flyersRef.current.map((f) =>
+              f.id === id ? { ...f, imageUrl: newUrl } : f
+            );
+            commitFlyers(nextFlyers);
+            updateDeltaSyncState((prev) => ({
+              ...prev,
+              baseline: buildBaselineFromFlyers(
+                prev.baseline,
+                nextFlyers,
+                nextFlyers.map((f, i) => prev.baseline.flyers[f.id]?.sortOrder ?? i)
+              ),
+            }));
+          }
+        },
+      });
+      const backups = await getActiveMigrationBackups();
+      setMigrationBackupCount(backups.length);
+      if (result.stoppedReason) {
+        setStorageNotice(result.stoppedReason);
+        notify(
+          result.migrated > 0
+            ? `تم نقل ${result.migrated} صورة بأمان وتوقفت البقية (${result.remaining}): ${result.stoppedReason}`
+            : result.stoppedReason,
+          'error'
+        );
+      } else if (result.migrated === 0) {
+        notify('لا توجد صور Base64 تحتاج إلى نقل — جميع الصور مفصولة بالفعل.');
+      } else {
+        notify(
+          `تم نقل ${result.migrated} صورة إلى Firebase Storage بنجاح (تبقّى ${result.remaining} للنقل التدريجي).`
+        );
+      }
+    } finally {
+      inFlightProductWritesRef.current = Math.max(0, inFlightProductWritesRef.current - 1);
+      inFlightFlyerWritesRef.current = Math.max(0, inFlightFlyerWritesRef.current - 1);
+      setIsMigratingImages(false);
+    }
+  }, [isCloudAdmin, isMigratingImages, isSyncingCloud, notify, commitProducts, commitFlyers, updateDeltaSyncState]);
+
+  const handleRollbackMigratedImages = useCallback(async () => {
+    const backups = await getActiveMigrationBackups();
+    if (backups.length === 0) {
+      notify('لا توجد نسخ احتياطية للرجوع عنها حالياً.');
+      return;
+    }
+    let restoredProds = 0;
+    let restoredFlyers = 0;
+    const prodBackups = new Map(
+      backups.filter((b) => b.kind === 'products').map((b) => [b.itemId, b])
+    );
+    const flyerBackups = new Map(
+      backups.filter((b) => b.kind === 'flyers').map((b) => [b.itemId, b])
+    );
+
+    if (prodBackups.size > 0) {
+      const nextProds = productsRef.current.map((p) => {
+        const b = prodBackups.get(p.id);
+        if (b && p.imageUrl === b.migratedUrl) {
+          restoredProds += 1;
+          return { ...p, imageUrl: b.originalImageUrl };
+        }
+        return p;
+      });
+      if (restoredProds > 0) commitProducts(nextProds);
+    }
+    if (flyerBackups.size > 0) {
+      const nextFlyers = flyersRef.current.map((f) => {
+        const b = flyerBackups.get(f.id);
+        if (b && f.imageUrl === b.migratedUrl) {
+          restoredFlyers += 1;
+          return { ...f, imageUrl: b.originalImageUrl };
+        }
+        return f;
+      });
+      if (restoredFlyers > 0) commitFlyers(nextFlyers);
+    }
+    for (const b of backups) {
+      await markMigrationBackupRolledBack(b);
+    }
+    setMigrationBackupCount(0);
+    if (restoredProds + restoredFlyers > 0) {
+      markPendingCloudSync();
+      notify(
+        `تم التراجع محلياً واستعادة ${restoredProds + restoredFlyers} صورة أصلية دون أي فقدان. اضغط «مزامنة الآن» فقط إذا أردت إرسالها للسحابة.`
+      );
+    } else {
+      notify('تم تحديث سجل النسخ الاحتياطية (لم تكن هناك صور مطابقة للرجوع عنها).');
+    }
+  }, [notify, commitProducts, commitFlyers, markPendingCloudSync]);
 
   const handleApplyReviewedSellingMethods = async () => {
-    const updates: Array<{ id: string; sellingMethod: SellingMethod }> = [];
-    const nextProducts = products.map((product) => {
+    const currentProducts = productsRef.current;
+    let changedCount = 0;
+    const nextProducts = currentProducts.map((product) => {
       if (isValidSellingMethod(product.sellingMethod)) return product;
       const reviewed = REVIEWED_PRODUCT_SELLING_METHODS[product.id];
       if (!reviewed) return product;
-      updates.push({ id: product.id, sellingMethod: reviewed });
+      changedCount += 1;
       return { ...product, sellingMethod: reviewed };
     });
 
-    if (updates.length === 0) {
+    if (changedCount === 0) {
       notify('جميع المنتجات المعتمدة تحتوي بالفعل على طريقة بيع محددة.');
       return;
     }
 
     commitProducts(nextProducts);
-
-    if (isCloudAdmin) {
-      setIsSyncingCloud(true);
-      try {
-        await updateProductSellingMethodsBatchCloud(updates);
-        notify(`تم حفظ طرق البيع المعتمدة لـ ${updates.length} منتج في السحابة بنجاح.`);
-      } catch {
-        notify('تم الحفظ محلياً، لكن تعذّر تحديث السحابة حالياً. حاول مجدداً.', 'error');
-      } finally {
-        setIsSyncingCloud(false);
-      }
-      return;
-    }
-
-    notify(
-      `تم تحديث ${updates.length} منتج محلياً — اربط حساب Google للمالك لحفظ التحديث في السحابة.`
-    );
+    markPendingCloudSync();
+    notify(`تم تحديث ${changedCount} منتج محلياً — اضغط «مزامنة الآن» لإرسال التغييرات إلى السحابة.`);
   };
 
   const handleConnectOwnerGoogle = async () => {
@@ -1588,7 +2567,9 @@ export default function App() {
       }
       setFirebaseUser(result.user);
       setAuthReady(true);
-      notify('تم تفعيل المزامنة السحابية بنجاح! يمكنك الآن قفل الموقع أو تشغيله لجميع الزبائن.');
+      notify(
+        'تم ربط حساب Google للمالك بنجاح! لن يتم إرسال أي كتابة تلقائياً — اضغط «مزامنة الآن» عندما تكون جاهزاً.'
+      );
     } catch (err) {
       const code = (err as { code?: string })?.code;
       let msg = 'تعذّر الاتصال بحساب Google. يرجى المحاولة مرة أخرى.';
@@ -1612,87 +2593,92 @@ export default function App() {
 
   const handleAuthenticated = () => {
     setIsSessionUnlocked(true);
-    setAdminSessionUnlocked(true);
-    notify('مرحباً بك في لوحة تحكم الإدارة.');
+    notify('تم التحقق من الجلسة بنجاح — مرحباً بك في لوحة تحكم الإدارة.');
   };
 
   const handleMoveFlyer = (flyerId: string, direction: 'prev' | 'next') => {
-    const idx = flyers.findIndex((f) => f.id === flyerId);
+    const currentFlyers = flyersRef.current;
+    const idx = currentFlyers.findIndex((f) => f.id === flyerId);
     if (idx === -1) return;
     const targetIdx = direction === 'prev' ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= flyers.length) return;
-    const next = [...flyers];
+    if (targetIdx < 0 || targetIdx >= currentFlyers.length) return;
+    const next = [...currentFlyers];
     [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
     commitFlyers(next);
-    if (isCloudAdmin) {
-      void saveFlyersOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب المجلة على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleReorderFlyer = (sourceId: string, targetId: string) => {
     if (sourceId === targetId) return;
-    const sourceIdx = flyers.findIndex((f) => f.id === sourceId);
-    const targetIdx = flyers.findIndex((f) => f.id === targetId);
+    const currentFlyers = flyersRef.current;
+    const sourceIdx = currentFlyers.findIndex((f) => f.id === sourceId);
+    const targetIdx = currentFlyers.findIndex((f) => f.id === targetId);
     if (sourceIdx === -1 || targetIdx === -1) return;
-    const next = [...flyers];
+    const next = [...currentFlyers];
     const [moved] = next.splice(sourceIdx, 1);
     next.splice(targetIdx, 0, moved);
     commitFlyers(next);
-    if (isCloudAdmin) {
-      void saveFlyersOrderCloud(next).catch(() => {
-        notify('تعذّر حفظ ترتيب المجلة على السحابة.', 'error');
-      });
-    }
+    markPendingCloudSync();
   };
 
   const handleSaveFlyer = (updated: OfferFlyer) => {
-    const next = flyers.map((f) => (f.id === updated.id ? updated : f));
-    const sortOrder = Math.max(0, next.findIndex((f) => f.id === updated.id));
+    const currentFlyers = flyersRef.current;
+    const next = currentFlyers.map((f) => (f.id === updated.id ? updated : f));
     commitFlyers(next);
     setEditingFlyerIndex(null);
-    if (isCloudAdmin) {
-      if (updated.imageUrl.length > 300000) {
-        notify('تم الحفظ محلياً فقط لأن حجم الصورة كبير جداً للسحابة.', 'error');
-        return;
-      }
-      void saveFlyerCloud(updated, sortOrder, cloudFlyerIdsRef.current.has(updated.id))
-        .then(() => {
-          cloudFlyerIdsRef.current.add(updated.id);
-        })
-        .catch(() => {
-          notify('تعذّر حفظ صفحة المجلة على السحابة.', 'error');
-        });
+    updateDeltaSyncState((prev) => {
+      const nextDeletes = removePendingDeletes(prev.pendingDeletes, 'flyers', [updated.id]);
+      return nextDeletes === prev.pendingDeletes ? prev : { ...prev, pendingDeletes: nextDeletes };
+    });
+    auditAdminAction({
+      action: 'flyer_updated',
+      targetId: updated.id,
+      details: `تحديث صفحة المجلة «${updated.title}».`,
+    });
+    markPendingCloudSync();
+    if (updated.imageUrl.length > 300000) {
+      notify('تم الحفظ محلياً فقط لأن حجم الصورة كبير جداً للسحابة.', 'error');
+      return;
     }
-    notify('تم تحديث صفحة المجلة وحفظها بنجاح.');
+    notify('تم تحديث صفحة المجلة محلياً — اضغط «مزامنة الآن» لإرسال التغيير.');
   };
 
   const handleLogout = () => {
+    void logoutServerAdminAPI();
     setIsSessionUnlocked(false);
-    setAdminSessionUnlocked(false);
+    setSecurityAlertCount(0);
     void signOut(auth);
     setQuickEditProduct(null);
     setIsReorderMode(false);
     setIsFlyerReorderMode(false);
     setEditingFlyerIndex(null);
     setActiveView('storefront');
-    notify('تم تسجيل الخروج بنجاح.');
+    notify('تم تسجيل الخروج وإبطال جلسة الإدارة بأمان.');
   };
 
   const handleToggleStoreClosed = () => {
-    const nextClosed = !isStoreClosed;
+    const currentSettings = settingsRef.current;
+    const nextClosed = !currentSettings.isStoreClosed;
+    const currentClosedMessage =
+      currentSettings.closedMessage?.trim() || 'الرجاء الانتظار لحين وضع العروض';
+    auditAdminAction({
+      action: 'store_lock_toggled',
+      severity: 'warning',
+      details: nextClosed ? 'تفعيل القفل الكامل للموقع أمام الزوار' : 'فتح الموقع للزبائن',
+    });
     commitSettings(
       {
-        ...settings,
+        ...currentSettings,
         isStoreClosed: nextClosed,
-        closedMessage,
+        closedMessage: currentClosedMessage,
       },
       nextClosed
-        ? 'تم قفل الموقع — يتبقى للزبائن فقط العروض الخاصة وقسم الخضار والفواكه.'
+        ? 'تم قفل الموقع محلياً — اضغط «مزامنة الآن» لتطبيق القفل على صفحة الزبائن.'
         : isOfferCountdownEnded
-          ? 'تم فتح القفل اليدوي، لكن عداد العرض منتهٍ حالياً — حدّث وقت العرض لفتح كامل الموقع.'
-          : 'تم تشغيل الموقع وإظهار جميع العروض للزبائن.'
+          ? previewLimitedHasAnyActive
+            ? `تم فتح القفل اليدوي محلياً (عداد العرض منتهٍ) — يتبقى للزبائن ${previewLimitedLongLabel}. اضغط «مزامنة الآن» لإرسال التغيير.`
+            : 'تم فتح القفل اليدوي محلياً (عداد العرض منتهٍ). اضغط «مزامنة الآن» لإرسال التغيير.'
+          : 'تم تشغيل الموقع محلياً — اضغط «مزامنة الآن» لإظهار جميع العروض للزبائن.'
     );
   };
 
@@ -1701,12 +2687,22 @@ export default function App() {
       <Navbar
         storeName={settings.storeName}
         activeView={activeView}
-        storeTab={storeTab}
+        storeTab={effectiveStoreTab}
+        hideStoreLinks={isClosedScreenForCustomer}
+        hideMagazineLink={isFlyersHiddenForCustomer}
+        showAdminButton={isAdminUnlocked}
         isClosedLimitedMode={isClosedLimitedModeForCustomer}
+        limitedModeLabel={limitedScopeLabel}
         onSelectStoreTab={(tab) => handleSelectStoreTab(tab)}
         onNavigateStore={() => {
           setActiveView('storefront');
-          setStoreTab(isClosedLimitedModeForCustomer ? 'products' : 'magazine');
+          setStoreTab(
+            isClosedLimitedModeForCustomer ||
+              isFlyersHiddenForCustomer ||
+              (isAdminUnlocked && isStoreClosed)
+              ? 'products'
+              : 'magazine'
+          );
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         onOpenAdmin={() => {
@@ -1729,12 +2725,26 @@ export default function App() {
               onToggleProductActive={handleToggleProductActive}
               onDeleteExpiredProducts={handleDeleteExpiredProducts}
               onSaveCategory={handleSaveCategory}
+              onToggleCategoryHidden={handleToggleCategoryHidden}
               onDeleteCategory={handleDeleteCategory}
               onMoveCategory={handleMoveCategory}
               onReorderCategory={handleReorderCategory}
               onMoveProduct={handleMoveProductRelative}
               onReorderProduct={handleReorderProduct}
-              onSaveSettings={commitSettings}
+              onSaveSettings={(nextSettings, successMessage) => {
+                const currentSettings = settingsRef.current;
+                auditAdminAction({
+                  action: 'settings_updated',
+                  severity: nextSettings.isStoreClosed !== currentSettings.isStoreClosed ? 'warning' : 'info',
+                  details:
+                    nextSettings.isStoreClosed !== currentSettings.isStoreClosed
+                      ? nextSettings.isStoreClosed
+                        ? 'تفعيل قفل الموقع'
+                        : 'إلغاء قفل الموقع'
+                      : 'تحديث إعدادات المتجر أو توقيت العرض',
+                });
+                commitSettings(nextSettings, successMessage);
+              }}
               savedCountLabels={savedCountLabels}
               onSaveCountLabel={handleSaveCountLabel}
               onRemoveSavedCountLabel={handleRemoveSavedCountLabel}
@@ -1746,11 +2756,37 @@ export default function App() {
               isCloudAdmin={isCloudAdmin}
               cloudAdminEmail={firebaseUser?.email ?? null}
               cloudAuthError={cloudAuthError}
+              cloudSyncError={cloudSyncError}
               isConnectingCloud={isConnectingCloud}
               onConnectOwnerGoogle={handleConnectOwnerGoogle}
+              pendingCloudSync={hasPendingCloudSync || deltaPlan.counts.totalWrites > 0}
+              deltaCounts={deltaPlan.counts}
+              failedSyncCount={deltaSyncState.failedKeys.length}
+              lastSyncStats={deltaSyncState.lastSyncStats}
+              baselineReady={baselineReady}
+              base64ImageCount={base64ImageStats.totalCount}
+              base64ImageKB={Math.round(base64ImageStats.estimatedBytes / 1024)}
+              migrationBackupCount={migrationBackupCount}
+              isMigratingImages={isMigratingImages}
+              storageNotice={storageNotice}
+              onMigrateImagesToStorage={handleMigrateImagesToStorage}
+              onRollbackMigratedImages={handleRollbackMigratedImages}
               hasOutdatedCloudCatalog={hasOutdatedCloudCatalog}
               isOfferCountdownEnded={isOfferCountdownEnded}
               requestedTab={requestedAdminTab}
+              flyers={flyers}
+              onToggleFlyersHidden={handleToggleFlyersHidden}
+              onDeleteFlyers={handleDeleteAllFlyers}
+              onDeleteAllProducts={handleDeleteAllProducts}
+              onRestoreDefaultProducts={handleRestoreDefaultProducts}
+              onOpenStorefrontForEdit={() => {
+                setActiveView('storefront');
+                setStoreTab('products');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onRestoreServerBackup={handleRestoreServerBackup}
+              securityAlertCount={securityAlertCount}
+              onSecurityAlertsChanged={setSecurityAlertCount}
               onLogout={handleLogout}
               onNotify={notify}
             />
@@ -1792,8 +2828,10 @@ export default function App() {
                   <Lock className="h-4 w-4 shrink-0 text-[#B80000]" />
                   <span>
                     {isStoreClosed
-                      ? `الموقع مقفل حالياً يدوياً أمام الزبائن — يتبقى لهم فقط العروض الخاصة وقسم الخضار والفواكه، والباقي مخفي عنهم (رسالة القفل: «${closedMessage}»). أنت تشاهد كامل العروض كمدير.`
-                      : 'انتهى وقت عداد العرض وتم إغلاق الموقع تلقائياً أمام الزبائن — يتبقى لهم فقط العروض الخاصة وقسم الخضار والفواكه، والباقي مخفي عنهم. أنت تشاهد كامل العروض كمدير.'}
+                      ? `الموقع مقفل حالياً أمام الآخرين — صفحة الزبائن مفتوحة لك وحدك بجميع العروض والأقسام لتعديل اللازم قبل إعادة فتحه (رسالة القفل للآخرين: «${closedMessage}»).`
+                      : previewLimitedHasAnyActive
+                        ? `انتهى وقت عداد العرض — يتبقى للزبائن حالياً ${previewLimitedLongLabel} فقط، وباقي الأقسام والمجلة مخفية عنهم. أنت تشاهد كامل العروض كمدير.`
+                        : 'انتهى وقت عداد العرض ولا توجد أصناف نشطة حالياً في العروض الخاصة أو الخضار والفواكه — يظهر للزبائن حالياً إشعار انتهاء العروض بالكامل. أنت تشاهد كامل العروض كمدير.'}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1812,14 +2850,26 @@ export default function App() {
                     </button>
                   )}
                   {isStoreClosed && (
-                    <button
-                      type="button"
-                      onClick={handleToggleStoreClosed}
-                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#4D8B1E] px-4 py-2 text-xs font-bold text-white hover:bg-[#3A6B15] cursor-pointer whitespace-nowrap"
-                    >
-                      <Unlock className="h-3.5 w-3.5" />
-                      <span>{isOfferCountdownEnded ? 'فتح القفل اليدوي' : 'تشغيل الموقع وإظهار العروض'}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveView('admin');
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B80000]/30 bg-white px-3.5 py-2 text-xs font-bold text-[#7A0404] hover:bg-[#FDE047]/30 cursor-pointer whitespace-nowrap"
+                      >
+                        <span>العودة للوحة الإدارة</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleStoreClosed}
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#4D8B1E] px-4 py-2 text-xs font-bold text-white hover:bg-[#3A6B15] cursor-pointer whitespace-nowrap"
+                      >
+                        <Unlock className="h-3.5 w-3.5" />
+                        <span>{isOfferCountdownEnded ? 'فتح القفل اليدوي' : 'تشغيل الموقع وإظهار العروض'}</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1849,22 +2899,29 @@ export default function App() {
             <div className="pointer-events-none absolute -top-24 -left-24 h-72 w-72 rounded-full bg-white/10 blur-3xl" />
             <SnowOverlay />
 
-            <div className="relative mx-auto max-w-7xl px-4 pt-8 pb-16 sm:px-6 sm:pt-12 sm:pb-24 lg:px-8 lg:pt-14 lg:pb-28">
+            <div className="relative mx-auto max-w-7xl px-4 pt-5 pb-16 sm:px-6 sm:pt-8 sm:pb-24 lg:px-8 lg:pt-10 lg:pb-28">
               <div className="flex flex-col gap-6 md:flex-row md:items-start md:justify-between md:gap-8">
                 <div className="flex-1 min-w-0">
                   {/* Top row on mobile keeps the logo big in the top-left corner opposite the badge & headline */}
                   <div className="flex items-start justify-between gap-2 sm:gap-5">
                     <div className="min-w-0 flex-1 max-w-2xl pt-2 sm:pt-1">
                       <div className="mb-3 flex flex-wrap items-center gap-2.5">
-                        {!isClosedLimitedModeForCustomer ? (
+                        {isClosedScreenForCustomer ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FDE047]/45 bg-[#1E0303]/60 px-3 py-1 text-[11px] sm:text-xs font-bold text-[#FDE047] backdrop-blur-xs">
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>
+                              {isFullClosedForCustomer ? 'الموقع مقفل حالياً' : 'انتهت العروض الحالية'}
+                            </span>
+                          </span>
+                        ) : isClosedLimitedModeForCustomer ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FDE047]/45 bg-[#1E0303]/60 px-3 py-1 text-[11px] sm:text-xs font-bold text-[#FDE047] backdrop-blur-xs">
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>{limitedScopeLabel} فقط</span>
+                          </span>
+                        ) : (
                           <span className="inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/12 px-3 py-1 text-[11px] sm:text-xs font-bold tracking-wider text-white backdrop-blur-xs">
                             <Snowflake className="h-3.5 w-3.5 text-[#FDE047]" />
                             <span dir="ltr">EMRAN BIG SALE · 19–20 / 12</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FDE047]/45 bg-[#1E0303]/60 px-3 py-1 text-[11px] sm:text-xs font-bold text-[#FDE047] backdrop-blur-xs">
-                            <Lock className="h-3.5 w-3.5" />
-                            <span>العروض الخاصة والخضار والفواكه فقط</span>
                           </span>
                         )}
                         <p className="text-xs sm:text-sm font-bold tracking-[0.12em] text-[#FDE047]">
@@ -1872,14 +2929,15 @@ export default function App() {
                         </p>
                       </div>
                       <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-extrabold leading-[1.2] tracking-tight text-white [text-wrap:balance] drop-shadow-[0_2px_10px_rgba(30,3,3,0.45)]">
-                        {isClosedLimitedModeForCustomer
-                          ? `العروض الخاصة وقسم الخضار والفواكه في ${settings.storeName}`
-                          : `أحدث عروض وأسعار ${settings.storeName} بين يديك`}
+                        {`أحدث عروض وأسعار ${settings.storeName} بين يديك`}
                       </h1>
                     </div>
 
                     {/* Mobile logo — larger, top-left corner, no white card box */}
-                    <div className="md:hidden relative shrink-0 -mt-2 -ml-1 flex items-center justify-center">
+                    <div
+                      onClick={handleSecretAdminTap}
+                      className="md:hidden relative shrink-0 -mt-2 -ml-1 flex items-center justify-center select-none"
+                    >
                       <div
                         aria-hidden="true"
                         className="pointer-events-none absolute -inset-4 rounded-full bg-[radial-gradient(closest-side,rgba(255,255,255,0.96)_0%,rgba(255,255,255,0.88)_58%,rgba(255,255,255,0.32)_82%,transparent_100%)]"
@@ -1888,26 +2946,45 @@ export default function App() {
                         src="/assets/emran_hero_logo_nobg.png"
                         alt={`شعار ${settings.storeName}`}
                         decoding="async"
-                        className="relative w-[132px] sm:w-[162px] h-auto object-contain drop-shadow-[0_2px_6px_rgba(255,255,255,0.85)]"
+                        draggable={false}
+                        className="relative w-[132px] sm:w-[162px] h-auto object-contain drop-shadow-[0_2px_6px_rgba(255,255,255,0.85)] select-none"
                       />
                     </div>
                   </div>
 
-                  {isClosedLimitedModeForCustomer ? (
+                  {isClosedScreenForCustomer ? (
                     <div className="mt-3.5 space-y-2.5">
                       <div className="inline-flex max-w-xl items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/60 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
-                        {isStoreClosed ? (
+                        {isFullClosedForCustomer ? (
                           <Lock className="h-4 w-4 shrink-0 text-[#FDE047]" />
                         ) : (
                           <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
                         )}
                         <span>
-                          {isStoreClosed
-                            ? `${closedMessage} — يتوفر حالياً العروض الخاصة وقسم الخضار والفواكه فقط.`
-                            : 'انتهى وقت العرض العام — يتوفر حالياً العروض الخاصة وقسم الخضار والفواكه فقط.'}
+                          {isFullClosedForCustomer
+                            ? closedMessage
+                            : 'انتهى وقت العرض العام ولا توجد أصناف متاحة حالياً — ترقّبوا العروض القادمة قريباً.'}
                         </span>
                       </div>
-                      {!isStoreClosed && settings.showOfferCountdown !== false && (
+                      {!isFullClosedForCustomer && settings.showOfferCountdown !== false && (
+                        <div>
+                          <OfferCountdown
+                            variant="hero"
+                            startAt={settings.offerStartAt}
+                            endAt={settings.offerEndAt}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ) : isClosedLimitedModeForCustomer ? (
+                    <div className="mt-3.5 space-y-2.5">
+                      <div className="inline-flex max-w-xl items-center gap-2 rounded-xl border border-[#FDE047]/45 bg-[#1E0303]/60 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-white backdrop-blur-xs shadow-sm">
+                        <Clock className="h-4 w-4 shrink-0 text-[#FDE047]" />
+                        <span>
+                          انتهى وقت العرض العام — يتوفر حالياً {limitedScopeLongLabel} فقط.
+                        </span>
+                      </div>
+                      {settings.showOfferCountdown !== false && (
                         <div>
                           <OfferCountdown
                             variant="hero"
@@ -1938,13 +3015,19 @@ export default function App() {
                   )}
 
                   <p className="mt-4 text-sm sm:text-base leading-7 text-white/90 max-w-xl">
-                    {isClosedLimitedModeForCustomer
-                      ? 'يمكنكم الآن تصفّح أصناف العروض الخاصة وقسم الخضار والفواكه الطازجة بانتظار إطلاق نشرة العروض القادمة.'
-                      : 'تصفّح جميع المنتجات الطازجة والمواد التموينية والعروض الخاصة مباشرة من كاميرا هاتفك دون الحاجة لتحميل أي تطبيق أو إنشاء حساب.'}
+                    {isClosedScreenForCustomer
+                      ? isFullClosedForCustomer
+                        ? 'تم إغلاق جميع الأقسام والعروض مؤقتاً من قِبل الإدارة بانتظار تحديث العروض الجديدة.'
+                        : 'نشكر ثقتكم بمتجرنا، وسنعود لكم قريباً بأحدث العروض والتخفيضات الطازجة.'
+                      : isClosedLimitedModeForCustomer
+                        ? `يمكنكم الآن تصفّح أصناف ${limitedScopeLongLabel} بانتظار إطلاق نشرة العروض القادمة.`
+                        : 'تصفّح جميع المنتجات الطازجة والمواد التموينية والعروض الخاصة مباشرة من كاميرا هاتفك دون الحاجة لتحميل أي تطبيق أو إنشاء حساب.'}
                   </p>
 
                   <div className="mt-7 grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
-                    {!isClosedLimitedModeForCustomer && (
+                    {!isClosedScreenForCustomer &&
+                      !isClosedLimitedModeForCustomer &&
+                      !isFlyersHiddenForCustomer && (
                       <button
                         type="button"
                         onClick={() => handleSelectStoreTab('magazine')}
@@ -1958,31 +3041,34 @@ export default function App() {
                         </span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        isClosedLimitedModeForCustomer
-                          ? handleScrollToSection('catalog')
-                          : handleSelectStoreTab('products')
-                      }
-                      className={`inline-flex min-w-0 items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-3 sm:px-5 py-3 text-xs sm:text-sm font-semibold transition-all duration-200 hover:-translate-y-0.5 cursor-pointer ${
-                        isClosedLimitedModeForCustomer
-                          ? 'col-span-2 sm:col-span-1 bg-white font-extrabold text-[#8F0303] shadow-sm hover:bg-[#FEF3C7]'
-                          : 'border border-white/35 bg-[#1E0303]/35 text-white backdrop-blur-xs hover:bg-white/15'
-                      }`}
-                    >
-                      <LayoutGrid
-                        className={`h-4 w-4 shrink-0 ${
-                          isClosedLimitedModeForCustomer ? 'text-[#B80000]' : 'text-[#FDE047]'
+                    {!isClosedScreenForCustomer && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isClosedLimitedModeForCustomer
+                            ? handleScrollToSection('catalog')
+                            : handleSelectStoreTab('products')
+                        }
+                        className={`relative overflow-hidden inline-flex min-w-0 items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-3 sm:px-5 py-3 text-xs sm:text-sm transition-all duration-200 hover:-translate-y-0.5 cursor-pointer ${
+                          isClosedLimitedModeForCustomer
+                            ? 'col-span-2 sm:col-span-1 bg-white font-extrabold text-[#8F0303] shadow-sm hover:bg-[#FEF3C7]'
+                            : `${FROST_BUTTON_SURFACE_CLASS} font-extrabold`
                         }`}
-                      />
-                      <span className="truncate">
-                        {isClosedLimitedModeForCustomer
-                          ? 'العروض الخاصة والخضار والفواكه'
-                          : 'المنتجات منفصلة'}{' '}
-                        <span className="tabular-nums">({visibleProducts.length})</span>
-                      </span>
-                    </button>
+                      >
+                        {!isClosedLimitedModeForCustomer && <IceRefractionOverlay />}
+                        <LayoutGrid
+                          className={`relative h-4 w-4 shrink-0 ${
+                            isClosedLimitedModeForCustomer ? 'text-[#B80000]' : 'text-[#0369A1]'
+                          }`}
+                        />
+                        <span className="relative truncate drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]">
+                          {isClosedLimitedModeForCustomer
+                            ? limitedScopeLabel
+                            : 'تصفح جميع المنتجات'}{' '}
+                          <span className="tabular-nums">({visibleProducts.length})</span>
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setIsQrModalOpen(true)}
@@ -1995,7 +3081,10 @@ export default function App() {
                 </div>
 
                 {/* Desktop / tablet logo — larger, anchored top-left, blended seamlessly with no boxy card */}
-                <div className="hidden md:flex shrink-0 self-start -mt-4 lg:-mt-6 -ml-2 items-center justify-center relative">
+                <div
+                  onClick={handleSecretAdminTap}
+                  className="hidden md:flex shrink-0 self-start -mt-4 lg:-mt-6 -ml-2 items-center justify-center relative select-none"
+                >
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute -inset-10 rounded-full bg-[radial-gradient(closest-side,rgba(255,255,255,0.97)_0%,rgba(255,255,255,0.90)_56%,rgba(255,255,255,0.34)_80%,transparent_100%)]"
@@ -2004,7 +3093,8 @@ export default function App() {
                     src="/assets/emran_hero_logo_nobg.png"
                     alt={`شعار ${settings.storeName}`}
                     decoding="async"
-                    className="relative w-[250px] lg:w-[320px] xl:w-[350px] h-auto object-contain drop-shadow-[0_2px_10px_rgba(255,255,255,0.9)] transition-transform duration-300 hover:scale-[1.03]"
+                    draggable={false}
+                    className="relative w-[250px] lg:w-[320px] xl:w-[350px] h-auto object-contain drop-shadow-[0_2px_10px_rgba(255,255,255,0.9)] transition-transform duration-300 hover:scale-[1.03] select-none"
                   />
                 </div>
               </div>
@@ -2029,80 +3119,129 @@ export default function App() {
             </div>
           </section>
 
-          {/* Top Standalone Switcher: hidden in closed mode so magazine tab disappears completely */}
-          {!isClosedLimitedModeForCustomer && (
-            <section id="store-tabs" className="sticky top-16 z-30 border-b border-[#DCE6F2] bg-white/95 backdrop-blur-md">
-              <div className="mx-auto max-w-7xl px-3 py-2.5 sm:px-6 sm:py-3 lg:px-8">
-                <div
-                  className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2.5"
-                  role="tablist"
-                  aria-label="أقسام عرض الموقع"
-                >
+          {isClosedScreenForCustomer ? (
+            <section
+              id="closed-store-notice"
+              className="relative z-10 mx-auto max-w-4xl px-4 py-12 sm:px-6 sm:py-16 lg:px-8"
+            >
+              <div className="rounded-3xl border border-[#DCE6F2] bg-white p-6 sm:p-10 text-center shadow-sm">
+                <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#FDF0F0] text-[#B80000]">
+                  {isFullClosedForCustomer ? (
+                    <Lock className="h-8 w-8" />
+                  ) : (
+                    <Clock className="h-8 w-8" />
+                  )}
+                </div>
+                <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#1E0303]">
+                  {isFullClosedForCustomer
+                    ? closedMessage
+                    : 'انتهت العروض الحالية بانتظار إطلاق العروض الجديدة'}
+                </h2>
+                <p className="mx-auto mt-2.5 max-w-xl text-sm leading-6 text-[#523E3A]">
+                  {isFullClosedForCustomer
+                    ? 'تم قفل الموقع مؤقتاً من قِبل الإدارة — جميع الأقسام والمنتجات ومجلة العروض متوقفة حالياً لحين وضع العروض الجديدة.'
+                    : 'انتهى وقت العروض ولا توجد حالياً أصناف نشطة في العروض الخاصة أو قسم الخضار والفواكه — ترقّبوا عروض عمران مول القادمة قريباً.'}
+                </p>
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={storeTab === 'magazine'}
-                    onClick={() => handleSelectStoreTab('magazine', false)}
-                    className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
-                      storeTab === 'magazine'
-                        ? 'bg-[#B80000] text-white shadow-sm'
-                        : 'emran-cta-glow border border-[#BAE6FD]/70 bg-gradient-to-l from-[#0284C7] via-[#0369A1] to-[#1E3A8A] text-white hover:brightness-110'
-                    }`}
+                    onClick={() => setIsQrModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#B80000] px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#7A0404] cursor-pointer"
                   >
-                    {storeTab !== 'magazine' && <ButtonSnowOverlay />}
-                    <Images
-                      className={`relative h-4 w-4 shrink-0 ${
-                        storeTab === 'magazine' ? 'text-white' : 'text-[#FDE047]'
-                      }`}
-                    />
-                    <span className="relative truncate drop-shadow-[0_1px_2px_rgba(12,35,64,0.35)]">
-                      <span className="sm:hidden">مجلة عمران مول</span>
-                      <span className="hidden sm:inline">مجلة عروض عمران مول</span>
-                    </span>
-                    <span
-                      className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
-                        storeTab === 'magazine' ? 'text-white/85' : 'text-[#E0F2FE]'
-                      }`}
-                    >
-                      ({flyers.length})
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={storeTab === 'products'}
-                    onClick={() => handleSelectStoreTab('products', false)}
-                    className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
-                      storeTab === 'products'
-                        ? 'bg-[#2B0404] text-white shadow-sm'
-                        : 'emran-cta-glow border border-[#BAE6FD]/70 bg-gradient-to-l from-[#0284C7] via-[#0369A1] to-[#1E3A8A] text-white hover:brightness-110'
-                    }`}
-                  >
-                    {storeTab !== 'products' && <ButtonSnowOverlay />}
-                    <LayoutGrid
-                      className={`relative h-4 w-4 shrink-0 ${
-                        storeTab === 'products' ? 'text-white' : 'text-[#FDE047]'
-                      }`}
-                    />
-                    <span className="relative truncate drop-shadow-[0_1px_2px_rgba(12,35,64,0.35)]">
-                      <span className="sm:hidden">المنتجات منفصلة</span>
-                      <span className="hidden sm:inline">المنتجات والأقسام منفصلة</span>
-                    </span>
-                    <span
-                      className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
-                        storeTab === 'products' ? 'text-white/85' : 'text-[#E0F2FE]'
-                      }`}
-                    >
-                      ({visibleProducts.length})
-                    </span>
+                    <QrCode className="h-4 w-4" />
+                    <span>رمز QR للمتجر</span>
                   </button>
                 </div>
               </div>
             </section>
-          )}
+          ) : (
+            <>
+              {/* Top Standalone Switcher: hidden in limited countdown mode or when magazine is hidden from customers */}
+              {!isClosedLimitedModeForCustomer && !isFlyersHiddenForCustomer && (
+                <section id="store-tabs" className="sticky top-16 z-30 border-b border-[#DCE6F2] bg-white/95 backdrop-blur-md">
+                  <div className="mx-auto max-w-7xl px-3 py-2.5 sm:px-6 sm:py-3 lg:px-8">
+                    <div
+                      className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2.5"
+                      role="tablist"
+                      aria-label="أقسام عرض الموقع"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={effectiveStoreTab === 'magazine'}
+                        onClick={() => handleSelectStoreTab('magazine', false)}
+                        className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
+                          effectiveStoreTab === 'magazine'
+                            ? 'bg-[#B80000] text-white shadow-sm'
+                            : 'emran-cta-glow border border-[#BAE6FD]/70 bg-gradient-to-l from-[#0284C7] via-[#0369A1] to-[#1E3A8A] text-white hover:brightness-110'
+                        }`}
+                      >
+                        {effectiveStoreTab !== 'magazine' && <ButtonSnowOverlay />}
+                        <Images
+                          className={`relative h-4 w-4 shrink-0 ${
+                            effectiveStoreTab === 'magazine' ? 'text-white' : 'text-[#FDE047]'
+                          }`}
+                        />
+                        <span className="relative truncate drop-shadow-[0_1px_2px_rgba(12,35,64,0.35)]">
+                          <span className="sm:hidden">مجلة عمران مول</span>
+                          <span className="hidden sm:inline">مجلة عروض عمران مول</span>
+                        </span>
+                        <span
+                          className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
+                            effectiveStoreTab === 'magazine' ? 'text-white/85' : 'text-[#E0F2FE]'
+                          }`}
+                        >
+                          ({flyers.length})
+                        </span>
+                        {isAdminUnlocked && settings.isFlyersHidden && (
+                          <span className="relative shrink-0 rounded bg-amber-300 px-1.5 py-0.5 text-[10px] font-extrabold text-[#1E0303]">
+                            مخفية
+                          </span>
+                        )}
+                      </button>
 
-          {!isClosedLimitedModeForCustomer && storeTab === 'magazine' ? (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={effectiveStoreTab === 'products'}
+                        onClick={() => handleSelectStoreTab('products', false)}
+                        className={`relative overflow-hidden flex min-w-0 sm:flex-none items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer ${
+                          effectiveStoreTab === 'products'
+                            ? 'bg-[#2B0404] text-white shadow-sm'
+                            : FROST_BUTTON_SURFACE_CLASS
+                        }`}
+                      >
+                        {effectiveStoreTab !== 'products' && <IceRefractionOverlay />}
+                        <LayoutGrid
+                          className={`relative h-4 w-4 shrink-0 ${
+                            effectiveStoreTab === 'products' ? 'text-white' : 'text-[#0369A1]'
+                          }`}
+                        />
+                        <span
+                          className={`relative truncate ${
+                            effectiveStoreTab === 'products'
+                              ? ''
+                              : 'drop-shadow-[0_1px_0_rgba(255,255,255,0.9)]'
+                          }`}
+                        >
+                          تصفح جميع المنتجات
+                        </span>
+                        <span
+                          className={`relative shrink-0 text-[11px] sm:text-xs font-bold tabular-nums ${
+                            effectiveStoreTab === 'products' ? 'text-white/85' : 'text-[#0369A1]'
+                          }`}
+                        >
+                          ({visibleProducts.length})
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {!isClosedLimitedModeForCustomer &&
+              !isFlyersHiddenForCustomer &&
+              effectiveStoreTab === 'magazine' ? (
             /* Standalone Tab 1: مجلة عروض عمران مول */
             <section id="posters-gallery" className="relative z-10 bg-transparent">
               <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
@@ -2128,6 +3267,29 @@ export default function App() {
                     {isAdminUnlocked && (
                       <button
                         type="button"
+                        onClick={handleToggleFlyersHidden}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                          settings.isFlyersHidden
+                            ? 'border-[#4D8B1E] bg-[#4D8B1E] text-white hover:bg-[#3A6D14]'
+                            : 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                        }`}
+                      >
+                        {settings.isFlyersHidden ? (
+                          <>
+                            <Eye className="h-4 w-4" />
+                            <span>إظهار المجلة للزبائن</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="h-4 w-4" />
+                            <span>إخفاء المجلة عن الزبائن</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                    {isAdminUnlocked && (
+                      <button
+                        type="button"
                         onClick={() => setIsFlyerReorderMode((v) => !v)}
                         className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
                           isFlyerReorderMode
@@ -2140,13 +3302,21 @@ export default function App() {
                       </button>
                     )}
                     <WinterSnowButton
+                      tone="frost"
                       onClick={() => handleSelectStoreTab('products')}
                       icon={<LayoutGrid className="h-4 w-4 sm:h-[18px] sm:w-[18px]" />}
                     >
-                      تصفح المنتجات منفصلة
+                      تصفح جميع المنتجات
                     </WinterSnowButton>
                   </div>
                 </div>
+
+                {isAdminUnlocked && settings.isFlyersHidden && (
+                  <div className="mb-5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-bold text-amber-900 flex items-center gap-2">
+                    <EyeOff className="h-4 w-4 shrink-0 text-amber-700" />
+                    <span>مجلة عروض عمران مول مخفية حالياً عن الزبائن — أنت تشاهدها كمدير ويمكنك إظهارها في أي وقت من الزر أعلاه.</span>
+                  </div>
+                )}
 
                 {isAdminUnlocked && isFlyerReorderMode && (
                   <div className="mb-5 rounded-xl border border-[#B80000]/30 bg-[#FDF6F6] px-4 py-2.5 text-xs font-bold text-[#7A0404] flex items-center gap-2">
@@ -2155,138 +3325,158 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 sm:gap-5">
-                  {flyers.map((flyer, index) => {
-                    const isDragOver = dragOverFlyerId === flyer.id && dragFlyerId !== flyer.id;
-                    const ownerReordering = isAdminUnlocked && isFlyerReorderMode;
-                    return (
-                      <article
-                        key={flyer.id}
-                        draggable={ownerReordering}
-                        onDragStart={ownerReordering ? () => setDragFlyerId(flyer.id) : undefined}
-                        onDragOver={
-                          ownerReordering
-                            ? (e) => {
-                                e.preventDefault();
-                                if (dragFlyerId && dragFlyerId !== flyer.id) {
-                                  setDragOverFlyerId(flyer.id);
-                                }
-                              }
-                            : undefined
-                        }
-                        onDrop={
-                          ownerReordering
-                            ? (e) => {
-                                e.preventDefault();
-                                if (dragFlyerId && dragFlyerId !== flyer.id) {
-                                  handleReorderFlyer(dragFlyerId, flyer.id);
-                                }
-                                setDragFlyerId(null);
-                                setDragOverFlyerId(null);
-                              }
-                            : undefined
-                        }
-                        onDragEnd={
-                          ownerReordering
-                            ? () => {
-                                setDragFlyerId(null);
-                                setDragOverFlyerId(null);
-                              }
-                            : undefined
-                        }
-                        onClick={() => setActiveFlyerIndex(index)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            setActiveFlyerIndex(index);
-                          }
-                        }}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`فتح بوستر ${flyer.title}`}
-                        className={`group flex flex-col overflow-hidden rounded-xl border bg-white text-right transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] ${
-                          ownerReordering
-                            ? isDragOver
-                              ? 'border-2 border-[#B80000] ring-2 ring-[#B80000]/30 shadow-lg cursor-grabbing scale-[1.01]'
-                              : 'border-dashed border-[#B80000]/60 shadow-sm cursor-grab'
-                            : 'border-[#E6DDD5] hover:-translate-y-0.5 hover:border-[#C60000]/50 hover:shadow-[0_14px_30px_-14px_rgba(122,4,4,0.22)] cursor-pointer'
-                        }`}
+                {flyers.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-[#D6C9BE] bg-white px-6 py-12 text-center">
+                    <p className="font-display text-base sm:text-lg font-bold text-[#1E0303]">
+                      لا توجد صفحات في مجلة العروض حالياً
+                    </p>
+                    <p className="mt-1.5 text-sm text-[#7D6660]">
+                      يمكنك تصفح الأقسام والمنتجات المتوفرة منفصلة أو العودة لاحقاً عند نشر المجلة الجديدة.
+                    </p>
+                    <div className="mt-5 flex justify-center">
+                      <WinterSnowButton
+                        tone="frost"
+                        onClick={() => handleSelectStoreTab('products')}
+                        icon={<LayoutGrid className="h-4 w-4 sm:h-[18px] sm:w-[18px]" />}
                       >
-                        <div className="relative aspect-[1131/1600] w-full overflow-hidden bg-[#380202]">
-                          <img
-                            src={flyer.imageUrl}
-                            alt={flyer.title}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                          />
-
-                          {isAdminUnlocked && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setEditingFlyerIndex(index);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.stopPropagation();
+                        تصفح جميع المنتجات
+                      </WinterSnowButton>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 sm:gap-5">
+                    {flyers.map((flyer, index) => {
+                      const isDragOver = dragOverFlyerId === flyer.id && dragFlyerId !== flyer.id;
+                      const ownerReordering = isAdminUnlocked && isFlyerReorderMode;
+                      return (
+                        <article
+                          key={flyer.id}
+                          draggable={ownerReordering}
+                          onDragStart={ownerReordering ? () => setDragFlyerId(flyer.id) : undefined}
+                          onDragOver={
+                            ownerReordering
+                              ? (e) => {
+                                  e.preventDefault();
+                                  if (dragFlyerId && dragFlyerId !== flyer.id) {
+                                    setDragOverFlyerId(flyer.id);
+                                  }
                                 }
-                              }}
-                              aria-label={`استبدال صورة ${flyer.title}`}
-                              title="استبدال الصورة أو تعديل العنوان"
-                              className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-md bg-[#1E0303]/85 px-2.5 py-1.5 text-[11px] font-bold leading-none text-white shadow-sm backdrop-blur-xs transition-colors hover:bg-[#B80000] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FDE047]"
-                            >
-                              <ImagePlus className="h-3.5 w-3.5" />
-                              <span>استبدال</span>
-                            </button>
-                          )}
+                              : undefined
+                          }
+                          onDrop={
+                            ownerReordering
+                              ? (e) => {
+                                  e.preventDefault();
+                                  if (dragFlyerId && dragFlyerId !== flyer.id) {
+                                    handleReorderFlyer(dragFlyerId, flyer.id);
+                                  }
+                                  setDragFlyerId(null);
+                                  setDragOverFlyerId(null);
+                                }
+                              : undefined
+                          }
+                          onDragEnd={
+                            ownerReordering
+                              ? () => {
+                                  setDragFlyerId(null);
+                                  setDragOverFlyerId(null);
+                                }
+                              : undefined
+                          }
+                          onClick={() => setActiveFlyerIndex(index)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setActiveFlyerIndex(index);
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`فتح بوستر ${flyer.title}`}
+                          className={`group flex flex-col overflow-hidden rounded-xl border bg-white text-right transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C60000] ${
+                            ownerReordering
+                              ? isDragOver
+                                ? 'border-2 border-[#B80000] ring-2 ring-[#B80000]/30 shadow-lg cursor-grabbing scale-[1.01]'
+                                : 'border-dashed border-[#B80000]/60 shadow-sm cursor-grab'
+                              : 'border-[#E6DDD5] hover:-translate-y-0.5 hover:border-[#C60000]/50 hover:shadow-[0_14px_30px_-14px_rgba(122,4,4,0.22)] cursor-pointer'
+                          }`}
+                        >
+                          <div className="relative aspect-[1131/1600] w-full overflow-hidden bg-[#380202]">
+                            <img
+                              src={flyer.imageUrl}
+                              alt={flyer.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                            />
 
-                          {ownerReordering && (
-                            <div
-                              onClick={(e) => e.stopPropagation()}
-                              onKeyDown={(e) => e.stopPropagation()}
-                              className="absolute inset-x-2 bottom-2 z-10 flex items-center justify-between gap-1.5 rounded-lg bg-[#1E0303]/90 px-2 py-1.5 text-white shadow-md backdrop-blur-xs"
-                            >
+                            {isAdminUnlocked && (
                               <button
                                 type="button"
-                                disabled={index === 0}
-                                onClick={() => handleMoveFlyer(flyer.id, 'prev')}
-                                aria-label={`تقديم صفحة ${index + 1}`}
-                                title="تقديم للأمام"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-white/15 hover:bg-[#B80000] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingFlyerIndex(index);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.stopPropagation();
+                                  }
+                                }}
+                                aria-label={`استبدال صورة ${flyer.title}`}
+                                title="استبدال الصورة أو تعديل العنوان"
+                                className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-md bg-[#1E0303]/85 px-2.5 py-1.5 text-[11px] font-bold leading-none text-white shadow-sm backdrop-blur-xs transition-colors hover:bg-[#B80000] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FDE047]"
                               >
-                                <ChevronRight className="h-4 w-4" />
+                                <ImagePlus className="h-3.5 w-3.5" />
+                                <span>استبدال</span>
                               </button>
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#FDE047] select-none tabular-nums">
-                                <GripVertical className="h-3.5 w-3.5" />
-                                #{index + 1}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={index === flyers.length - 1}
-                                onClick={() => handleMoveFlyer(flyer.id, 'next')}
-                                aria-label={`تأخير صفحة ${index + 1}`}
-                                title="تأخير للخلف"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-white/15 hover:bg-[#B80000] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                            )}
+
+                            {ownerReordering && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => e.stopPropagation()}
+                                className="absolute inset-x-2 bottom-2 z-10 flex items-center justify-between gap-1.5 rounded-lg bg-[#1E0303]/90 px-2 py-1.5 text-white shadow-md backdrop-blur-xs"
                               >
-                                <ChevronLeft className="h-4 w-4" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        <div className="p-3 sm:p-3.5">
-                          <p className="text-xs sm:text-sm font-bold text-[#1E0303] line-clamp-1 group-hover:text-[#B80000] transition-colors">
-                            {flyer.title}
-                          </p>
-                          <p className="mt-0.5 text-[11px] text-[#7D6660] line-clamp-1 tabular-nums">
-                            صفحة {index + 1} من {flyers.length}
-                          </p>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => handleMoveFlyer(flyer.id, 'prev')}
+                                  aria-label={`تقديم صفحة ${index + 1}`}
+                                  title="تقديم للأمام"
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-white/15 hover:bg-[#B80000] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                                >
+                                  <ChevronRight className="h-4 w-4" />
+                                </button>
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#FDE047] select-none tabular-nums">
+                                  <GripVertical className="h-3.5 w-3.5" />
+                                  #{index + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={index === flyers.length - 1}
+                                  onClick={() => handleMoveFlyer(flyer.id, 'next')}
+                                  aria-label={`تأخير صفحة ${index + 1}`}
+                                  title="تأخير للخلف"
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-white/15 hover:bg-[#B80000] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                                >
+                                  <ChevronLeft className="h-4 w-4" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="p-3 sm:p-3.5">
+                            <p className="text-xs sm:text-sm font-bold text-[#1E0303] line-clamp-1 group-hover:text-[#B80000] transition-colors">
+                              {flyer.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[#7D6660] line-clamp-1 tabular-nums">
+                              صفحة {index + 1} من {flyers.length}
+                            </p>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </section>
           ) : (
@@ -2590,33 +3780,39 @@ export default function App() {
                         role="tablist"
                         aria-label="أقسام المنتجات"
                       >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={selectedCategoryId === 'all'}
-                          onClick={() => {
-                            setSelectedCategoryId('all');
-                            if (isReorderMode) setReorderScope('items');
-                          }}
-                          className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            selectedCategoryId === 'all'
-                              ? 'bg-[#2B0404] text-white'
-                              : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
-                          }`}
-                        >
-                          {isClosedLimitedModeForCustomer ? 'جميع المتاح' : 'جميع الأقسام'} (
-                          {
-                            visibleProducts.filter(
-                              (p) => (!onlySpecial || p.isSpecialOffer) && matchesBranchFilter(p)
-                            ).length
-                          }
-                          )
-                        </button>
+                        {!(isClosedLimitedModeForCustomer && displayCategories.length === 1) && (
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={selectedCategoryId === 'all'}
+                            onClick={() => {
+                              setSelectedCategoryId('all');
+                              if (isReorderMode) setReorderScope('items');
+                            }}
+                            className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              selectedCategoryId === 'all'
+                                ? 'bg-[#2B0404] text-white'
+                                : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
+                            }`}
+                          >
+                            {isClosedLimitedModeForCustomer ? 'جميع المتاح' : 'جميع الأقسام'} (
+                            {
+                              visibleProducts.filter(
+                                (p) => (!onlySpecial || p.isSpecialOffer) && matchesBranchFilter(p)
+                              ).length
+                            }
+                            )
+                          </button>
+                        )}
                         {displayCategories.map((cat) => {
                           const catCount = categoryCounts.get(cat.id) || 0;
                           const isSpecialTab =
                             cat.id === 'cat-special' || cat.name.trim() === 'العروض الخاصة';
-                          const isSelected = selectedCategoryId === cat.id;
+                          const isSingleLimited =
+                            isClosedLimitedModeForCustomer && displayCategories.length === 1;
+                          const isSelected = isSingleLimited
+                            ? selectedCategoryId === 'all' || selectedCategoryId === cat.id
+                            : selectedCategoryId === cat.id;
                           return (
                             <button
                               key={cat.id}
@@ -2632,12 +3828,18 @@ export default function App() {
                                   ? isSpecialTab
                                     ? 'bg-[#1E0303] text-[#FDE047] shadow-xs'
                                     : 'bg-[#B80000] text-white'
-                                  : isSpecialTab
-                                    ? 'border border-[#B80000]/35 bg-[#FDF0F0] text-[#7A0404] hover:bg-[#B80000] hover:text-white'
-                                    : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
+                                  : isAdminUnlocked && cat.isHidden
+                                    ? 'border border-dashed border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                    : isSpecialTab
+                                      ? 'border border-[#B80000]/35 bg-[#FDF0F0] text-[#7A0404] hover:bg-[#B80000] hover:text-white'
+                                      : 'bg-[#F3ECE6] text-[#523E3A] hover:bg-[#E6DDD5] hover:text-[#1E0303]'
                               }`}
                             >
-                              {isSpecialTab && <Sparkles className="h-3.5 w-3.5 shrink-0" />}
+                              {isAdminUnlocked && cat.isHidden ? (
+                                <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                isSpecialTab && <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                              )}
                               <span>{cat.name}</span>
                               {catCount > 0 && (
                                 <span
@@ -2807,7 +4009,7 @@ export default function App() {
                     <h2 className="font-display text-xl sm:text-2xl font-bold text-[#1E0303]">
                       {selectedCategoryId === 'all'
                         ? isClosedLimitedModeForCustomer
-                          ? 'العروض الخاصة وقسم الخضار والفواكه'
+                          ? limitedScopeLongLabel
                           : onlySpecial
                             ? 'العروض الخاصة موزعة حسب الأقسام'
                             : 'جميع المنتجات والعروض منفصلة حسب القسم'
@@ -2815,14 +4017,41 @@ export default function App() {
                     </h2>
                     <p className="mt-1 text-xs sm:text-sm text-[#7D6660]">
                       {isClosedLimitedModeForCustomer
-                        ? 'المتاح حالياً للزبائن: العروض الخاصة وقسم الخضار والفواكه فقط — اضغط على أي منتج لعرض تفاصيله.'
+                        ? `المتاح حالياً للزبائن: ${limitedScopeLongLabel} فقط — اضغط على أي منتج لعرض تفاصيله.`
                         : offerWindowText
                           ? `وقت العرض: ${offerWindowText} — اضغط على أي منتج لعرض تفاصيله.`
                           : 'اضغط على أي منتج لعرض تفاصيله.'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
-                    {!isClosedLimitedModeForCustomer && (
+                    {isAdminUnlocked && selectedCategoryId !== 'all' && (() => {
+                      const activeCat = categories.find((c) => c.id === selectedCategoryId);
+                      if (!activeCat) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCategoryHidden(activeCat.id)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                            activeCat.isHidden
+                              ? 'border-[#4D8B1E] bg-[#4D8B1E] text-white hover:bg-[#3A6D14]'
+                              : 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                          }`}
+                        >
+                          {activeCat.isHidden ? (
+                            <>
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>القسم مخفي — إظهار للزبائن</span>
+                            </>
+                          ) : (
+                            <>
+                              <EyeOff className="h-3.5 w-3.5" />
+                              <span>إخفاء هذا القسم عن الزبائن</span>
+                            </>
+                          )}
+                        </button>
+                      );
+                    })()}
+                    {!isClosedLimitedModeForCustomer && !isFlyersHiddenForCustomer && (
                       <WinterSnowButton
                         onClick={() => handleSelectStoreTab('magazine')}
                         icon={<Images className="h-4 w-4 sm:h-[18px] sm:w-[18px]" />}
@@ -2876,27 +4105,41 @@ export default function App() {
                         visibleProducts.length === 0 &&
                         !searchQuery.trim()
                           ? 'لا توجد أصناف متاحة حالياً في العروض الخاصة أو الخضار والفواكه'
-                          : selectedCategoryId === 'cat-special'
-                            ? 'قسم العروض الخاصة جاهز!'
-                            : searchQuery.trim()
-                              ? `لم نجد تطابقاً تاماً لعبارة «${searchQuery.trim()}»`
-                              : 'لا توجد أصناف مطابقة للفلاتر الحالية'}
+                          : visibleProducts.length === 0 &&
+                              !searchQuery.trim() &&
+                              selectedCategoryId === 'all' &&
+                              !isAdminUnlocked
+                            ? 'لا توجد عروض فعّالة حالياً'
+                            : selectedCategoryId === 'cat-special'
+                              ? 'قسم العروض الخاصة جاهز!'
+                              : searchQuery.trim()
+                                ? `لم نجد تطابقاً تاماً لعبارة «${searchQuery.trim()}»`
+                                : 'لا توجد أصناف مطابقة للفلاتر الحالية'}
                       </p>
                       <p className="mt-1.5 text-sm text-[#7D6660]">
                         {isClosedLimitedModeForCustomer &&
                         visibleProducts.length === 0 &&
                         !searchQuery.trim()
                           ? 'العروض العامة مغلقة حالياً — ترقّبوا إضافة أصناف العروض الخاصة والخضار والفواكه قريباً!'
-                          : selectedCategoryId === 'cat-special'
-                            ? isAdminUnlocked
-                              ? 'يمكنك نقل أي منتج إلى قسم «العروض الخاصة» عبر زر «تعديل» على المنتج أو إضافة منتج جديد من لوحة الإدارة.'
-                              : 'ترقّبوا أقوى العروض الخاصة هنا قريباً!'
-                            : alternativeMatches.length > 0
-                              ? 'لكن إليك بدائل حقيقية مشابهة متوفرة حالياً في عمران مول بالأسفل (ليست مطابقة تماماً).'
-                              : 'جرّب البحث بكلمة أخرى أو تصفّح جميع الأقسام المتاحة.'}
+                          : visibleProducts.length === 0 &&
+                              !searchQuery.trim() &&
+                              selectedCategoryId === 'all' &&
+                              !isAdminUnlocked
+                            ? 'انتهت العروض الحالية أو تم إخفاؤها مؤقتاً — ترقّبوا إطلاق عروض عمران مول الجديدة قريباً!'
+                            : selectedCategoryId === 'cat-special'
+                              ? isAdminUnlocked
+                                ? 'يمكنك نقل أي منتج إلى قسم «العروض الخاصة» عبر زر «تعديل» على المنتج أو إضافة منتج جديد من لوحة الإدارة.'
+                                : 'ترقّبوا أقوى العروض الخاصة هنا قريباً!'
+                              : alternativeMatches.length > 0
+                                ? 'لكن إليك بدائل حقيقية مشابهة متوفرة حالياً في عمران مول بالأسفل (ليست مطابقة تماماً).'
+                                : 'جرّب البحث بكلمة أخرى أو تصفّح جميع الأقسام المتاحة.'}
                       </p>
                       <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-                        {!(isClosedLimitedModeForCustomer && visibleProducts.length === 0 && !searchQuery.trim()) && (
+                        {!(
+                          visibleProducts.length === 0 &&
+                          !searchQuery.trim() &&
+                          selectedCategoryId === 'all'
+                        ) && (
                           <button
                             type="button"
                             onClick={handleResetAllFilters}
@@ -2955,10 +4198,12 @@ export default function App() {
                     {groupedByCategory.map((section) => {
                       const sectionIds = section.items.map((p) => p.id);
                       const ownerReordering = isAdminUnlocked && isReorderMode && reorderScope === 'items';
+                      const sectionCategory = categories.find((c) => c.id === section.id);
+                      const isSectionHidden = Boolean(sectionCategory?.isHidden);
                       return (
                         <div key={section.id} className="space-y-4">
                           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6DDD5] pb-2.5">
-                            <div className="flex items-center gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2.5">
                               <span className="h-6 w-1.5 rounded-full bg-[#B80000]" aria-hidden="true" />
                               <h3 className="font-display text-lg sm:text-xl font-extrabold text-[#1E0303]">
                                 {section.name}
@@ -2966,17 +4211,47 @@ export default function App() {
                               <span className="rounded-md bg-[#F3ECE6] px-2 py-0.5 text-xs font-bold text-[#523E3A] tabular-nums">
                                 {section.items.length} {section.items.length === 1 ? 'صنف' : 'أصناف'}
                               </span>
+                              {isAdminUnlocked && isSectionHidden && (
+                                <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                                  مخفي عن الزبائن
+                                </span>
+                              )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedCategoryId(section.id);
-                                document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
-                              }}
-                              className="text-xs font-bold text-[#B80000] hover:text-[#7A0404] cursor-pointer whitespace-nowrap"
-                            >
-                              عرض هذا القسم فقط
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {isAdminUnlocked && sectionCategory && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCategoryHidden(section.id)}
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                    isSectionHidden
+                                      ? 'border-[#4D8B1E] bg-[#4D8B1E] text-white hover:bg-[#3A6D14]'
+                                      : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                  }`}
+                                >
+                                  {isSectionHidden ? (
+                                    <>
+                                      <Eye className="h-3.5 w-3.5" />
+                                      <span>إظهار للزبائن</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <EyeOff className="h-3.5 w-3.5" />
+                                      <span>إخفاء القسم عن الزبائن</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCategoryId(section.id);
+                                  document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                                }}
+                                className="text-xs font-bold text-[#B80000] hover:text-[#7A0404] cursor-pointer whitespace-nowrap"
+                              >
+                                عرض هذا القسم فقط
+                              </button>
+                            </div>
                           </div>
 
                           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:gap-6">
@@ -3107,6 +4382,8 @@ export default function App() {
               </section>
             </>
           )}
+            </>
+          )}
 
           {/* Store Info Band */}
           <section id="about-store" className="relative z-10 border-t border-[#DCE6F2] bg-[#E6EFF8]">
@@ -3165,7 +4442,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-6 text-xs font-medium text-[#E6DDD5]">
-            {!isClosedLimitedModeForCustomer && (
+            {!isClosedScreenForCustomer && !isClosedLimitedModeForCustomer && (
               <button
                 type="button"
                 onClick={() => handleSelectStoreTab('magazine')}
@@ -3174,17 +4451,19 @@ export default function App() {
                 مجلة عروض عمران مول
               </button>
             )}
-            <button
-              type="button"
-              onClick={() =>
-                isClosedLimitedModeForCustomer
-                  ? handleScrollToSection('catalog')
-                  : handleSelectStoreTab('products')
-              }
-              className="hover:text-[#FDE047] transition-colors cursor-pointer"
-            >
-              {isClosedLimitedModeForCustomer ? 'العروض الخاصة والخضار والفواكه' : 'المنتجات والأقسام'}
-            </button>
+            {!isClosedScreenForCustomer && (
+              <button
+                type="button"
+                onClick={() =>
+                  isClosedLimitedModeForCustomer
+                    ? handleScrollToSection('catalog')
+                    : handleSelectStoreTab('products')
+                }
+                className="hover:text-[#FDE047] transition-colors cursor-pointer"
+              >
+                {isClosedLimitedModeForCustomer ? limitedScopeLabel : 'المنتجات والأقسام'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsQrModalOpen(true)}
@@ -3192,16 +4471,18 @@ export default function App() {
             >
               رمز QR
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveView('admin');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="hover:text-[#FDE047] transition-colors cursor-pointer"
-            >
-              لوحة الإدارة
-            </button>
+            {isAdminUnlocked && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveView('admin');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="hover:text-[#FDE047] transition-colors cursor-pointer"
+              >
+                لوحة الإدارة
+              </button>
+            )}
           </div>
         </div>
       </footer>
@@ -3227,7 +4508,7 @@ export default function App() {
       />
 
       {/* Emran Mall Smart Assistant Floating Widget */}
-      {activeView === 'storefront' && (
+      {activeView === 'storefront' && !isClosedScreenForCustomer && (
         <SmartAssistantWidget
           isOpen={isAssistantOpen}
           onToggleOpen={setIsAssistantOpen}

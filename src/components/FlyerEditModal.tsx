@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { X, Upload, Link2, RotateCcw, ImagePlus } from 'lucide-react';
 import type { OfferFlyer } from '../types';
 import { OFFER_FLYERS } from '../data/seed';
-import { compressImageFile } from '../utils/storage';
+import { compressImageFile, extractDataUrlMime } from '../utils/storage';
+import { verifyAdminMediaUploadAPI } from '../lib/adminSecurityClient';
 
 interface FlyerEditModalProps {
   flyer: OfferFlyer | null;
@@ -65,6 +66,13 @@ export function FlyerEditModal({
     setError(null);
     try {
       const dataUrl = await compressImageFile(file, 1400, 0.88);
+      const compressedMime = extractDataUrlMime(dataUrl);
+      await verifyAdminMediaUploadAPI({
+        dataUrl,
+        fileName: file.name,
+        mimeType: compressedMime,
+        enforceCatalogLimit: true,
+      });
       setImageUrl(dataUrl);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحميل الصورة المختارة.');
@@ -155,7 +163,7 @@ export function FlyerEditModal({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 onChange={handleFileChange}
                 className="hidden"
               />

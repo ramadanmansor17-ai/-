@@ -1119,14 +1119,32 @@ export function buildShoppingListWhatsAppUrl(
   items: ShoppingListItem[],
   currency: string,
   storeName: string,
-  productMap?: Map<string, Product>
+  productMap?: Map<string, Product>,
+  serverValidation?: {
+    valid: boolean;
+    currency: string;
+    serverTotal: number;
+    items: Array<{
+      id: string;
+      available: boolean;
+      quantity: number;
+      serverUnitPrice: number;
+      serverLineTotal: number;
+    }>;
+  } | null
 ): string {
   const active = items.filter((i) => !i.checked);
   const source = active.length > 0 ? active : items;
+  const serverLineMap = new Map(
+    (serverValidation?.valid ? serverValidation.items : []).map((line) => [line.id, line])
+  );
+  const useServerPricing = Boolean(serverValidation?.valid);
+  const activeCurrency = useServerPricing && serverValidation?.currency ? serverValidation.currency : currency;
   let total = 0;
   const lines = [`📝 قائمة مشترياتي من ${storeName}:`];
   source.forEach((it, i) => {
     const linked = it.productId ? productMap?.get(it.productId) : undefined;
+    const verifiedLine = serverLineMap.get(it.id);
     const {
       sellingMethod,
       customSellingUnit,
@@ -1135,7 +1153,9 @@ export function buildShoppingListWhatsAppUrl(
       sellingUnitCountLabel,
       hideSellingMethodFromCustomer,
     } = resolveItemSellingMethod(it, linked);
-    const qty = getShoppingItemQuantity(it, sellingMethod, priceBaseGrams);
+    const qty = verifiedLine
+      ? verifiedLine.quantity
+      : getShoppingItemQuantity(it, sellingMethod, priceBaseGrams);
     const qtyText = formatCartQuantityDisplay(
       qty,
       sellingMethod,
@@ -1144,21 +1164,29 @@ export function buildShoppingListWhatsAppUrl(
       hideSellingMethodFromCustomer,
       sellingUnitCountLabel
     );
-    const unitPrice = getEffectiveShoppingUnitPrice(it, linked);
-    const lineTotal = getShoppingItemTotal(it, sellingMethod, linked);
+    const unitPrice = verifiedLine
+      ? verifiedLine.serverUnitPrice
+      : getEffectiveShoppingUnitPrice(it, linked);
+    const lineTotal = verifiedLine
+      ? verifiedLine.serverLineTotal
+      : getShoppingItemTotal(it, sellingMethod, linked);
     total += lineTotal;
     const pkgWeight = it.packageWeight || linked?.weight;
     const weightNote = pkgWeight ? ` (العبوة: ${pkgWeight})` : '';
+    const availabilityNote = verifiedLine && !verifiedLine.available ? ' [غير متوفر حالياً]' : '';
     const priceNote =
       lineTotal > 0
         ? qty !== 1
-          ? ` — ${qtyText} × ${formatPrice(unitPrice)} = ${formatPrice(lineTotal)} ${currency}`
-          : ` — ${qtyText} (${formatPrice(lineTotal)} ${currency})`
+          ? ` — ${qtyText} × ${formatPrice(unitPrice)} = ${formatPrice(lineTotal)} ${activeCurrency}`
+          : ` — ${qtyText} (${formatPrice(lineTotal)} ${activeCurrency})`
         : ` — ${qtyText}`;
-    lines.push(`${i + 1}. ${it.label}${weightNote}${priceNote}`);
+    lines.push(`${i + 1}. ${it.label}${weightNote}${priceNote}${availabilityNote}`);
   });
-  if (total > 0) {
-    lines.push(`الإجمالي التقريبي: ${formatPrice(total)} ${currency}`);
+  const finalTotal = useServerPricing && serverValidation ? serverValidation.serverTotal : total;
+  if (finalTotal > 0) {
+    lines.push(
+      `${useServerPricing ? 'الإجمالي المعتمد من الخادم' : 'الإجمالي التقريبي'}: ${formatPrice(finalTotal)} ${activeCurrency}`
+    );
   }
   return `https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`;
 }
@@ -1282,6 +1310,17 @@ export async function prepareImageForVisualSearch(file: File): Promise<{
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
   previewUrl: string;
 }> {
+  const mime = (file.type || '').toLowerCase();
+  const lowerName = (file.name || '').toLowerCase();
+  const allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+  const isBlockedExt = /\.(svg|html?|php|phtml|js|mjs|cjs|exe|dll|bat|cmd|sh)$/i.test(lowerName);
+  const hasAllowedExt = /\.(jpe?g|png|webp)$/i.test(lowerName);
+  if (isBlockedExt || (!allowedMimes.has(mime) && !(mime === '' && hasAllowedExt))) {
+    throw new Error('يُسمح فقط باختيار صور بصيغة JPG أو PNG أو WebP.');
+  }
+  if (file.size <= 0 || file.size > 5 * 1024 * 1024) {
+    throw new Error('حجم الصورة يتجاوز الحد الأقصى المسموح به (5 ميجابايت).');
+  }
   const maxDim = 900;
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

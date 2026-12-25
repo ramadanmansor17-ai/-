@@ -1,6 +1,8 @@
 export interface Category {
   id: string;
   name: string;
+  /** When true, hides this entire category and its products from customers */
+  isHidden?: boolean;
   createdAt: string;
 }
 
@@ -23,8 +25,12 @@ export type SellingMethod =
 
 export interface Product {
   id: string;
-  /** Mandatory: product image URL or compressed data URL */
+  /** Mandatory: product image URL or compressed data URL (may be empty string when separated into /productImages/{imageRef}) */
   imageUrl: string;
+  /** Optional: document ID in /productImages holding the Base64 image separately from editable metadata */
+  imageRef?: string;
+  /** Optional: 64-bit hex hash of the product image for IndexedDB caching and Delta Sync change detection */
+  imageHash?: string;
   /** Optional key for styled fallback illustration when image is missing or custom SVG preset */
   fallbackKind?:
     | 'meat'
@@ -112,6 +118,8 @@ export interface StoreSettings {
   offerEndAt?: string;
   /** When false, hides the countdown timer from storefront visitors */
   showOfferCountdown?: boolean;
+  /** When true, hides the Emran Mall magazine flyers section & tab from customers */
+  isFlyersHidden?: boolean;
 }
 
 export interface OfferFlyer {
@@ -175,6 +183,94 @@ export interface ImageSearchAnalysis {
 }
 
 export type ActiveView = 'storefront' | 'admin';
-export type AdminTab = 'products' | 'categories' | 'visits' | 'search' | 'qr' | 'settings';
+export type AdminTab =
+  | 'products'
+  | 'categories'
+  | 'visits'
+  | 'search'
+  | 'qr'
+  | 'security'
+  | 'settings';
 export type SortOption = 'manual' | 'newest' | 'price-asc' | 'price-desc' | 'name';
 export type ProductStatus = 'active' | 'expired' | 'upcoming' | 'hidden';
+
+export type SecuritySeverity = 'info' | 'warning' | 'critical';
+
+export interface SecurityAuditLog {
+  id: string;
+  timestamp: string;
+  category:
+    | 'auth'
+    | 'admin_action'
+    | 'waf_block'
+    | 'rate_limit'
+    | 'upload_guard'
+    | 'cart_guard'
+    | 'backup';
+  action: string;
+  actor: string;
+  ip: string;
+  severity: SecuritySeverity;
+  targetId?: string;
+  details: string;
+}
+
+export interface SecurityAlertItem {
+  id: string;
+  timestamp: string;
+  severity: 'warning' | 'critical';
+  title: string;
+  message: string;
+  category: string;
+  ip: string;
+  acknowledged: boolean;
+}
+
+export interface BackupSummaryItem {
+  id: string;
+  createdAt: string;
+  trigger: 'auto' | 'manual' | 'pre-restore';
+  productCount: number;
+  categoryCount: number;
+  flyerCount: number;
+  hasAnalytics?: boolean;
+  integrityVerified?: boolean;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface SecurityOverviewData {
+  twoFactorEnabled: boolean;
+  recoveryCodesRemaining: number;
+  activeSessionCount: number;
+  idleTimeoutMinutes: number;
+  envPasswordOverride?: boolean;
+  envPasswordSource?: 'ADMIN_PASSWORD' | 'ADMIN_PASSWORD_HASH' | null;
+  logs: SecurityAuditLog[];
+  alerts: SecurityAlertItem[];
+  backups: BackupSummaryItem[];
+}
+
+export interface VerifiedCartLine {
+  id: string;
+  productId?: string;
+  label: string;
+  available: boolean;
+  reason?: string;
+  sellingMethod: SellingMethod;
+  quantity: number;
+  serverUnitPrice: number;
+  serverLineTotal: number;
+  priceTampered: boolean;
+}
+
+export interface ServerCartValidationResult {
+  valid: boolean;
+  storeClosed: boolean;
+  currency: string;
+  serverTotal: number;
+  activeItemsCount: number;
+  tamperedItemsCount: number;
+  items: VerifiedCartLine[];
+  warnings: string[];
+}

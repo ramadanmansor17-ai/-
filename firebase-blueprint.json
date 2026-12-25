@@ -76,6 +76,10 @@
           "type": "boolean",
           "description": "Controls whether the live offer countdown timer is displayed on the storefront."
         },
+        "isFlyersHidden": {
+          "type": "boolean",
+          "description": "When true, hides the Emran Mall magazine flyers tab and gallery from customers."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -111,6 +115,10 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "isHidden": {
+          "type": "boolean",
+          "description": "When true, hides this entire category and its products from customers."
+        },
         "sortOrder": {
           "type": "integer",
           "description": "Zero-based display order index."
@@ -140,6 +148,20 @@
         "imageUrl": {
           "type": "string",
           "maxLength": 300000
+        },
+        "imageRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional document ID inside /productImages holding the Base64 image separately from editable product metadata."
+        },
+        "imageHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-fA-F0-9]+$",
+          "description": "Optional deterministic hex hash of the product image used for IndexedDB caching and Delta Sync change detection."
         },
         "fallbackKind": {
           "type": "string",
@@ -301,6 +323,35 @@
         "updatedAt"
       ]
     },
+    "ProductImage": {
+      "title": "ProductImage",
+      "description": "Separated immutable image payload for a product so editing price, name, category, or sortOrder never rewrites large Base64 blobs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000
+        },
+        "imageHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "imageUrl", "imageHash", "updatedAt"]
+    },
     "OfferFlyer": {
       "title": "OfferFlyer",
       "description": "Magazine offer flyer page shown in the magazine tab.",
@@ -427,6 +478,67 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["productId", "name", "count", "updatedAt"]
+    },
+    "SecurityLog": {
+      "title": "SecurityLog",
+      "description": "Immutable admin security & audit trail record.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["auth", "admin_action", "backup", "upload_guard", "security"]
+        },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "action", "severity", "actorEmail", "details", "createdAt"]
+    },
+    "AdminVaultConfig": {
+      "title": "AdminVaultConfig",
+      "description": "Owner-only encrypted backup of admin scrypt password hash, 2FA secret, and recovery code hashes to survive container restarts.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer" },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 300,
+          "pattern": "^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$"
+        },
+        "twoFactorEnabled": { "type": "boolean" },
+        "twoFactorSecretEnc": { "type": "string", "maxLength": 1024 },
+        "recoveryCodeHashes": {
+          "type": "array",
+          "description": "Up to 12 scrypt-hashed single-use recovery codes."
+        },
+        "keyMode": { "type": "string", "enum": ["env", "vault"] },
+        "vaultKeyHex": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "version",
+        "passwordHash",
+        "twoFactorEnabled",
+        "recoveryCodeHashes",
+        "keyMode",
+        "updatedAtIso",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -441,6 +553,10 @@
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
       "description": "Ordered catalog products and offers visible when store is open (or always to admins)."
+    },
+    "/productImages/{productId}": {
+      "schema": { "$ref": "#/entities/ProductImage" },
+      "description": "Optional separated Base64 product image documents readable when store is open (or always to admins) and writable only by verified admins."
     },
     "/flyers/{flyerId}": {
       "schema": { "$ref": "#/entities/OfferFlyer" },
@@ -465,6 +581,14 @@
     "/productSearches/{productId}": {
       "schema": { "$ref": "#/entities/ProductSearchStat" },
       "description": "Aggregate product search selection counters (no PII), readable only by admins."
+    },
+    "/securityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SecurityLog" },
+      "description": "Append-only immutable audit log readable and creatable only by verified admins."
+    },
+    "/adminVault/{docId}": {
+      "schema": { "$ref": "#/entities/AdminVaultConfig" },
+      "description": "Owner-only private vault document at /adminVault/config persisting scrypt password hash and encrypted 2FA config across container restarts."
     }
   }
 }

@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { X, Upload, ImagePlus, Trash2, Link2, MapPin, Plus, Search, Sparkles } from 'lucide-react';
+import { Clock, X, Upload, ImagePlus, Trash2, Link2, MapPin, Plus, Search, Sparkles } from 'lucide-react';
 import type { Category, Product, SellingMethod } from '../types';
 import { UNIT_SUGGESTIONS } from '../data/seed';
+import {
+  getJordanEndOfDay,
+  parseOfferDateTimeMs,
+  resolveProductOfferBoundary,
+  shiftOfferDateTimeByHours,
+  toDateTimeLocalInputValue,
+} from '../utils/offerTimer';
 import {
   formatCountPhrase,
   formatQuantityWithSellingUnit,
@@ -21,6 +28,7 @@ import {
 } from '../utils/sellingMethod';
 import {
   compressImageFile,
+  extractDataUrlMime,
   generateId,
   normalizeBranchList,
   normalizeBranchName,
@@ -28,6 +36,8 @@ import {
   normalizeSavedCountLabels,
 } from '../utils/storage';
 import { ProductImage } from './ProductImage';
+import { ProductOfferCountdown } from './OfferCountdown';
+import { verifyAdminMediaUploadAPI } from '../lib/adminSecurityClient';
 
 interface ProductFormModalProps {
   isOpen: boolean;
@@ -91,6 +101,7 @@ export function ProductFormModal({
   const [relatedSearch, setRelatedSearch] = useState('');
   const [hideFromSearch, setHideFromSearch] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -126,8 +137,8 @@ export function ProductFormModal({
       setWeight(editingProduct.weight || '');
       setOrigin(editingProduct.origin || '');
       setDescription(editingProduct.description || '');
-      setOfferStartDate(editingProduct.offerStartDate || '');
-      setOfferEndDate(editingProduct.offerEndDate || '');
+      setOfferStartDate(toDateTimeLocalInputValue(editingProduct.offerStartDate, 'start'));
+      setOfferEndDate(toDateTimeLocalInputValue(editingProduct.offerEndDate, 'end'));
       setImageUrl(editingProduct.imageUrl || '');
       setIsActive(editingProduct.isActive);
       setIsSpecialOffer(editingProduct.isSpecialOffer);
@@ -175,6 +186,7 @@ export function ProductFormModal({
       setRelatedSearch('');
       setHideFromSearch(false);
     }
+    setImageError(null);
   }, [isOpen, editingProduct, categories]);
 
   useEffect(() => {
@@ -203,14 +215,25 @@ export function ProductFormModal({
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setImageError(null);
     setError(null);
     setUploading(true);
     try {
       const compressed = await compressImageFile(file);
+      const compressedMime = extractDataUrlMime(compressed);
+      await verifyAdminMediaUploadAPI({
+        dataUrl: compressed,
+        fileName: file.name,
+        mimeType: compressedMime,
+        enforceCatalogLimit: true,
+      });
       setImageUrl(compressed);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تحميل الصورة المختارة.');
+      const msg = err instanceof Error ? err.message : 'تعذر تحميل الصورة المختارة.';
+      setImageError(msg);
+      setError(msg);
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -295,8 +318,28 @@ export function ProductFormModal({
       setError('السعر قبل العرض غير صحيح.');
       return;
     }
-    if (offerStartDate && offerEndDate && offerEndDate < offerStartDate) {
-      setError('تاريخ انتهاء العرض يجب أن يكون بعد تاريخ البداية أو مساوياً له.');
+    const normalizedOfferStart = offerStartDate.trim()
+      ? toDateTimeLocalInputValue(offerStartDate, 'start')
+      : '';
+    const normalizedOfferEnd = offerEndDate.trim()
+      ? toDateTimeLocalInputValue(offerEndDate, 'end')
+      : '';
+    if (offerStartDate.trim() && !normalizedOfferStart) {
+      setError('صيغة وقت بداية العرض غير صالحة.');
+      return;
+    }
+    if (offerEndDate.trim() && !normalizedOfferEnd) {
+      setError('صيغة وقت انتهاء العرض غير صالحة.');
+      return;
+    }
+    const startMs = normalizedOfferStart
+      ? parseOfferDateTimeMs(resolveProductOfferBoundary(normalizedOfferStart, 'start'))
+      : null;
+    const endMs = normalizedOfferEnd
+      ? parseOfferDateTimeMs(resolveProductOfferBoundary(normalizedOfferEnd, 'end'))
+      : null;
+    if (startMs !== null && endMs !== null && endMs <= startMs) {
+      setError('وقت انتهاء العرض يجب أن يكون بعد وقت البداية.');
       return;
     }
 
@@ -344,8 +387,8 @@ export function ProductFormModal({
       weight: weight.trim() || undefined,
       origin: origin.trim() || undefined,
       description: description.trim() || undefined,
-      offerStartDate: offerStartDate || undefined,
-      offerEndDate: offerEndDate || undefined,
+      offerStartDate: normalizedOfferStart || undefined,
+      offerEndDate: normalizedOfferEnd || undefined,
       availableBranches: resolvedBranches.length > 0 ? resolvedBranches : undefined,
       brand: brand.trim().slice(0, 100) || undefined,
       aliases: resolvedAliases.length > 0 ? resolvedAliases : undefined,
@@ -467,7 +510,7 @@ export function ProductFormModal({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -521,6 +564,11 @@ export function ProductFormModal({
                 <p className="text-[11px] text-[#7D6660]">
                   تُضغط الصور المرفوعة تلقائياً للحفاظ على سرعة الموقع وجودة العرض.
                 </p>
+                {imageError && (
+                  <p className="rounded-lg border border-[#B80000]/25 bg-[#FDF0F0] px-3 py-2 text-xs font-semibold text-[#7A0404]">
+                    {imageError}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -651,7 +699,7 @@ export function ProductFormModal({
                   الوزن الذي ينطبق عليه السعر المعروض
                 </label>
                 <p className="text-[11px] leading-5 text-[#523E3A]">
-                  إذا كان العرض على صنف يباع بالكيلو لكن السعر المعروض يخص 250 غرام مثلاً (مثل الكاندي بـ 1.25 لكل 250 غرام)، اختر وزن العرض ليُحسب سعر الكيلو (5.00) تلقائياً في السلة وتبدأ الكمية من 250 غرام.
+                  إذا كان العرض على صنف يباع بالكيلو لكن السعر المعروض يخص 250 غرام مثلاً (مثل الكاندي بـ 1.25 / 250 غرام)، اختر وزن العرض ليُحسب سعر الكيلو (5.00) تلقائياً في السلة وتبدأ الكمية من 250 غرام.
                 </p>
                 <div className="grid gap-2 sm:grid-cols-2">
                   <select
@@ -1025,35 +1073,95 @@ export function ProductFormModal({
             ))}
           </div>
 
-          {/* Optional Offer Dates */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label htmlFor="prod-start" className="block text-xs font-medium text-[#523E3A]">
-                تاريخ بداية العرض (اختياري)
+          {/* Optional Per-Product Offer Timer (Start & End DateTime) */}
+          <div className="space-y-3 rounded-xl border border-[#B80000]/25 bg-[#FAF6F2] p-4">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-[#B80000] shrink-0" />
+              <label className="text-xs font-extrabold text-[#1E0303]">
+                مؤقت ومدة عرض الصنف نفسه (اختياري — بتوقيت الأردن)
               </label>
-              <input
-                id="prod-start"
-                type="date"
-                value={offerStartDate}
-                onChange={(e) => setOfferStartDate(e.target.value)}
-                className="w-full rounded-lg border border-[#E6DDD5] px-3.5 py-2.5 text-sm text-[#1E0303] tabular-nums focus:border-[#B80000] focus:outline-none"
-              />
             </div>
-            <div className="space-y-1.5">
-              <label htmlFor="prod-end" className="block text-xs font-medium text-[#523E3A]">
-                تاريخ انتهاء العرض (اختياري)
-              </label>
-              <input
-                id="prod-end"
-                type="date"
-                value={offerEndDate}
-                onChange={(e) => setOfferEndDate(e.target.value)}
-                className="w-full rounded-lg border border-[#E6DDD5] px-3.5 py-2.5 text-sm text-[#1E0303] tabular-nums focus:border-[#B80000] focus:outline-none"
-              />
-              <p className="text-[11px] text-[#7D6660]">
-                يُخفى المنتج تلقائياً عن الزبائن فور انتهاء هذا التاريخ.
-              </p>
+            <p className="text-[11px] leading-5 text-[#523E3A]">
+              حدّد تاريخ ووقت بداية ونهاية العرض لهذا الصنف ليظهر له مؤقت تنازلي (أيام، ساعات، دقائق، ثواني) خاص به، ويُخفى الصنف تلقائياً عن الزبائن فور انتهاء وقته.
+            </p>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label htmlFor="prod-start" className="block text-xs font-bold text-[#1E0303]">
+                  بداية العرض (من)
+                </label>
+                <input
+                  id="prod-start"
+                  type="datetime-local"
+                  dir="ltr"
+                  value={offerStartDate}
+                  onChange={(e) => {
+                    setOfferStartDate(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-lg border border-[#E6DDD5] bg-white px-3 py-2 text-xs sm:text-sm text-[#1E0303] tabular-nums focus:border-[#B80000] focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="prod-end" className="block text-xs font-bold text-[#1E0303]">
+                  انتهاء العرض (إلى)
+                </label>
+                <input
+                  id="prod-end"
+                  type="datetime-local"
+                  dir="ltr"
+                  value={offerEndDate}
+                  onChange={(e) => {
+                    setOfferEndDate(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-lg border border-[#E6DDD5] bg-white px-3 py-2 text-xs sm:text-sm text-[#1E0303] tabular-nums focus:border-[#B80000] focus:outline-none"
+                />
+              </div>
             </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const base = offerEndDate || offerStartDate;
+                  setOfferEndDate(shiftOfferDateTimeByHours(base, 24));
+                  setError(null);
+                }}
+                className="rounded-lg border border-[#E6DDD5] bg-white px-3 py-1.5 text-[11px] font-bold text-[#1E0303] hover:bg-[#E6DDD5] cursor-pointer"
+              >
+                +24 ساعة للنهاية
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOfferEndDate(getJordanEndOfDay(offerEndDate || offerStartDate));
+                  setError(null);
+                }}
+                className="rounded-lg border border-[#E6DDD5] bg-white px-3 py-1.5 text-[11px] font-bold text-[#1E0303] hover:bg-[#E6DDD5] cursor-pointer"
+              >
+                نهاية اليوم (11:59 م)
+              </button>
+              {(offerStartDate || offerEndDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOfferStartDate('');
+                    setOfferEndDate('');
+                    setError(null);
+                  }}
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-[#7D6660] hover:text-[#B80000] cursor-pointer"
+                >
+                  مسح أوقات هذا الصنف
+                </button>
+              )}
+            </div>
+
+            <ProductOfferCountdown
+              offerStartDate={offerStartDate}
+              offerEndDate={offerEndDate}
+              variant="form-preview"
+            />
           </div>
 
           {/* Long Description */}
