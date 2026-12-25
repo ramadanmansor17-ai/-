@@ -994,17 +994,21 @@ export default function App() {
           const seq = ++productsSnapshotSeqRef.current;
           if (cloudProducts.some(isSeparatedImageProduct)) {
             // Hydrate separated /productImages docs through IndexedDB cache (0 extra reads on cache hit)
-            void resolveProductImagesWithCache(cloudProducts).then(({ products: hydrated }) => {
-              if (seq !== productsSnapshotSeqRef.current) return;
-              if (isAdminWithPendingSyncRef.current) return;
-              if (inFlightProductWritesRef.current > 0 || Date.now() < localProductLockUntilRef.current) {
-                deferredCloudProductsRef.current = hydrated;
-                scheduleDeferredFlush('products', 600);
-                return;
-              }
-              setProducts(hydrated);
-              saveProducts(hydrated);
-            });
+            void resolveProductImagesWithCache(cloudProducts)
+              .then(({ products: hydrated }) => {
+                if (seq !== productsSnapshotSeqRef.current) return;
+                if (isAdminWithPendingSyncRef.current) return;
+                if (inFlightProductWritesRef.current > 0 || Date.now() < localProductLockUntilRef.current) {
+                  deferredCloudProductsRef.current = hydrated;
+                  scheduleDeferredFlush('products', 600);
+                  return;
+                }
+                setProducts(hydrated);
+                saveProducts(hydrated);
+              })
+              .catch(() => {
+                // Keep existing local/cloud metadata safely without unhandled rejection
+              });
           } else {
             setProducts(cloudProducts);
             saveProducts(cloudProducts);

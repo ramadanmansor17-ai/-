@@ -370,7 +370,7 @@ service cloud.firestore {
     // create/update/delete strictly restricted to verified admins.
     match /productImages/{productId} {
       allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
-      allow list: if isAdmin() || isStoreOpen();
+      allow list: if isAdmin();
 
       allow create: if isVerifiedUser() &&
         isValidId(productId) &&

@@ -166,10 +166,14 @@ export async function idbGetCachedProductImage(
       ? entry.imageBase64.trim()
       : '';
   if (!imageBase64) return null;
-  if (expectedHash && entry.imageHash !== expectedHash) return null;
+  const cachedHash = typeof entry.imageHash === 'string' ? entry.imageHash.trim() : '';
+  if (!cachedHash) return null;
+  if (expectedHash && cachedHash.toLowerCase() !== expectedHash.trim().toLowerCase()) {
+    return null;
+  }
   return {
     productId: entry.productId,
-    imageHash: entry.imageHash,
+    imageHash: cachedHash,
     imageBase64,
     cachedAt: entry.cachedAt,
   };

@@ -147,7 +147,8 @@
         },
         "imageUrl": {
           "type": "string",
-          "maxLength": 300000
+          "maxLength": 300000,
+          "description": "Inline URL/assets path or legacy Base64 data URL. Set to empty string when the image is separated into /productImages/{imageRef}."
         },
         "imageRef": {
           "type": "string",
@@ -551,7 +552,7 @@
     },
     "/productImages/{productId}": {
       "schema": { "$ref": "#/entities/ProductImage" },
-      "description": "Optional separated Base64 product image documents readable when store is open (or always to admins) and writable only by verified admins."
+      "description": "Optional separated Base64 product image documents. Single-document get is allowed when store is open (or always for admins); full collection list, create, update, and delete are strictly restricted to verified admins."
     },
     "/flyers/{flyerId}": {
       "schema": { "$ref": "#/entities/OfferFlyer" },

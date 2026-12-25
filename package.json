@@ -9,7 +9,13 @@
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit",
+    "lint:rules": "eslint firestore.rules",
+    "lint:eslint": "eslint .",
+    "test:images": "tsx tests/productImages.test.ts",
+    "test:delta-sync": "tsx tests/deltaSync.test.ts",
+    "test:rules": "firebase emulators:exec --only firestore \"tsx tests/firestoreRules.test.ts\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

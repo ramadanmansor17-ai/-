@@ -83,6 +83,10 @@ export function isPermissionDeniedError(error: unknown): boolean {
   return message.includes('Missing or insufficient permissions') || message.includes('permission-denied');
 }
 
+/**
+ * Optional manual Firestore connectivity diagnostic.
+ * Not invoked automatically at startup to avoid unnecessary Firestore reads.
+ */
 export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -92,5 +96,3 @@ export async function testConnection(): Promise<void> {
     }
   }
 }
-
-void testConnection();
