@@ -180,22 +180,27 @@ service cloud.firestore {
       return !('imageRef' in data) || (data.imageRef is string && isValidId(data.imageRef));
     }
 
-    function isOptionalImageHash(data) {
-      return !('imageHash' in data) || (
-        data.imageHash is string &&
-        data.imageHash.size() >= 1 &&
-        data.imageHash.size() <= 64 &&
-        data.imageHash.matches('^[a-fA-F0-9]+$')
-      );
+    function isValidImageBase64(val) {
+      return val is string &&
+        val.size() >= 1 &&
+        val.size() <= 300000 &&
+        val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$');
     }
 
-    function isValidProductImage(data, docId) {
-      return data.id is string && data.id == docId && isValidId(data.id) &&
-        isSafeImageUrl(data.imageUrl, false) &&
-        data.imageHash is string &&
-        data.imageHash.size() >= 1 &&
-        data.imageHash.size() <= 64 &&
-        data.imageHash.matches('^[a-fA-F0-9]+$') &&
+    function isValidImageHash(val) {
+      return val is string &&
+        val.size() >= 1 &&
+        val.size() <= 64 &&
+        val.matches('^[a-fA-F0-9]+$');
+    }
+
+    function isOptionalImageHash(data) {
+      return !('imageHash' in data) || isValidImageHash(data.imageHash);
+    }
+
+    function isValidProductImage(data) {
+      return isValidImageBase64(data.imageBase64) &&
+        isValidImageHash(data.imageHash) &&
         data.updatedAt is timestamp &&
         data.updatedAt == request.time;
     }
@@ -369,16 +374,15 @@ service cloud.firestore {
 
       allow create: if isVerifiedUser() &&
         isValidId(productId) &&
-        incoming().keys().hasAll(['id', 'imageUrl', 'imageHash', 'updatedAt']) &&
-        incoming().keys().hasOnly(['id', 'imageUrl', 'imageHash', 'updatedAt']) &&
-        isValidProductImage(incoming(), productId) &&
+        incoming().keys().hasAll(['imageBase64', 'imageHash', 'updatedAt']) &&
+        incoming().keys().hasOnly(['imageBase64', 'imageHash', 'updatedAt']) &&
+        isValidProductImage(incoming()) &&
         isAdmin();
 
       allow update: if isVerifiedUser() &&
         isValidId(productId) &&
-        isValidProductImage(incoming(), productId) &&
-        incoming().id == existing().id &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['imageUrl', 'imageHash', 'updatedAt']) &&
+        isValidProductImage(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['imageBase64', 'imageHash', 'updatedAt']) &&
         isAdmin();
 
       allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();

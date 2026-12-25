@@ -1,38 +1,16 @@
 import type { Category, OfferFlyer, Product, StoreSettings } from '../types';
 
 const IDB_NAME = 'emran_mall_local_v1';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 
 const STORE_CATALOG = 'catalog';
-const STORE_UPLOAD_CACHE = 'uploadCache';
-const STORE_MIGRATION_BACKUPS = 'migrationBackups';
 const STORE_PRODUCT_IMAGE_CACHE = 'productImageCache';
 
 export interface CachedProductImageEntry {
   productId: string;
   imageHash: string;
-  imageUrl: string;
+  imageBase64: string;
   cachedAt: string;
-}
-
-export interface UploadedImageCacheEntry {
-  contentHash: string;
-  url: string;
-  path: string;
-  sizeBytes: number;
-  uploadedAt: string;
-}
-
-export interface ImageMigrationBackupEntry {
-  /** Unique key: `${kind}:${itemId}` */
-  id: string;
-  kind: 'products' | 'flyers';
-  itemId: string;
-  originalImageUrl: string;
-  migratedUrl: string;
-  migratedPath: string;
-  migratedAt: string;
-  status: 'migrated' | 'rolled_back';
 }
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
@@ -52,12 +30,6 @@ function openLocalDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_CATALOG)) {
           db.createObjectStore(STORE_CATALOG);
-        }
-        if (!db.objectStoreNames.contains(STORE_UPLOAD_CACHE)) {
-          db.createObjectStore(STORE_UPLOAD_CACHE, { keyPath: 'contentHash' });
-        }
-        if (!db.objectStoreNames.contains(STORE_MIGRATION_BACKUPS)) {
-          db.createObjectStore(STORE_MIGRATION_BACKUPS, { keyPath: 'id' });
         }
         if (!db.objectStoreNames.contains(STORE_PRODUCT_IMAGE_CACHE)) {
           db.createObjectStore(STORE_PRODUCT_IMAGE_CACHE, { keyPath: 'productId' });
@@ -135,22 +107,6 @@ async function idbDelete(storeName: string, key: IDBValidKey): Promise<boolean> 
   });
 }
 
-async function idbGetAll<T>(storeName: string): Promise<T[]> {
-  const db = await openLocalDb();
-  if (!db) return [];
-  return new Promise<T[]>((resolve) => {
-    try {
-      const tx = db.transaction(storeName, 'readonly');
-      const store = tx.objectStore(storeName);
-      const req = store.getAll();
-      req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
-}
-
 // ==================== Catalog Persistence (Full Base64 Safe) ====================
 
 export async function idbSaveProducts(products: Product[]): Promise<boolean> {
@@ -188,90 +144,47 @@ export async function idbLoadSettings(): Promise<StoreSettings | null> {
   return idbGet<StoreSettings>(STORE_CATALOG, 'settings');
 }
 
-// ==================== Uploaded Image Deduplication Cache ====================
+// ==================== Separated /productImages Cache (Hash-Verified) ====================
 
-export async function idbGetUploadedImageCache(
-  contentHash: string
-): Promise<UploadedImageCacheEntry | null> {
-  if (!contentHash) return null;
-  return idbGet<UploadedImageCacheEntry>(STORE_UPLOAD_CACHE, contentHash);
-}
-
-export async function idbPutUploadedImageCache(
-  entry: UploadedImageCacheEntry
-): Promise<boolean> {
-  return idbPut(STORE_UPLOAD_CACHE, entry);
-}
-
-export async function idbDeleteUploadedImageCache(contentHash: string): Promise<boolean> {
-  if (!contentHash) return false;
-  return idbDelete(STORE_UPLOAD_CACHE, contentHash);
-}
-
-// ==================== Separated /productImages Cache (Read Units Saver) ====================
-
+/**
+ * Reads a cached separated image from IndexedDB.
+ * When `expectedHash` is provided, a mismatched cache entry is strictly rejected
+ * (returns `null`) so a stale image is never displayed after an update.
+ */
 export async function idbGetCachedProductImage(
   productId: string,
   expectedHash?: string
 ): Promise<CachedProductImageEntry | null> {
   if (!productId) return null;
-  const entry = await idbGet<CachedProductImageEntry>(STORE_PRODUCT_IMAGE_CACHE, productId);
-  if (!entry || !entry.imageUrl) return null;
+  const entry = await idbGet<CachedProductImageEntry & { imageUrl?: string }>(
+    STORE_PRODUCT_IMAGE_CACHE,
+    productId
+  );
+  if (!entry) return null;
+  const imageBase64 =
+    typeof entry.imageBase64 === 'string' && entry.imageBase64.trim()
+      ? entry.imageBase64.trim()
+      : '';
+  if (!imageBase64) return null;
   if (expectedHash && entry.imageHash !== expectedHash) return null;
-  return entry;
+  return {
+    productId: entry.productId,
+    imageHash: entry.imageHash,
+    imageBase64,
+    cachedAt: entry.cachedAt,
+  };
 }
 
 export async function idbPutCachedProductImage(
   entry: CachedProductImageEntry
 ): Promise<boolean> {
-  if (!entry.productId || !entry.imageUrl) return false;
+  if (!entry.productId || !entry.imageBase64 || !entry.imageHash) return false;
   return idbPut(STORE_PRODUCT_IMAGE_CACHE, entry);
 }
 
 export async function idbDeleteCachedProductImage(productId: string): Promise<boolean> {
   if (!productId) return false;
   return idbDelete(STORE_PRODUCT_IMAGE_CACHE, productId);
-}
-
-// ==================== Migration Rollback Backups ====================
-
-export async function idbSaveMigrationBackup(
-  entry: ImageMigrationBackupEntry
-): Promise<boolean> {
-  return idbPut(STORE_MIGRATION_BACKUPS, entry);
-}
-
-export async function idbListMigrationBackups(): Promise<ImageMigrationBackupEntry[]> {
-  return idbGetAll<ImageMigrationBackupEntry>(STORE_MIGRATION_BACKUPS);
-}
-
-export async function idbGetMigrationBackup(
-  kind: 'products' | 'flyers',
-  itemId: string
-): Promise<ImageMigrationBackupEntry | null> {
-  return idbGet<ImageMigrationBackupEntry>(STORE_MIGRATION_BACKUPS, `${kind}:${itemId}`);
-}
-
-export async function idbDeleteMigrationBackup(
-  kind: 'products' | 'flyers',
-  itemId: string
-): Promise<boolean> {
-  return idbDelete(STORE_MIGRATION_BACKUPS, `${kind}:${itemId}`);
-}
-
-export async function idbClearMigrationBackups(): Promise<boolean> {
-  const db = await openLocalDb();
-  if (!db) return false;
-  return new Promise<boolean>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_MIGRATION_BACKUPS, 'readwrite');
-      const req = tx.objectStore(STORE_MIGRATION_BACKUPS).clear();
-      req.onsuccess = () => resolve(true);
-      req.onerror = () => resolve(false);
-    } catch {
-      resolve(false);
-    }
-  });
 }
 
 // ==================== Local Storage Quota Check Helper ====================

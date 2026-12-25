@@ -116,13 +116,6 @@ interface AdminDashboardProps {
   failedSyncCount?: number;
   lastSyncStats?: LastSyncStats | null;
   baselineReady?: boolean;
-  base64ImageCount?: number;
-  base64ImageKB?: number;
-  migrationBackupCount?: number;
-  isMigratingImages?: boolean;
-  storageNotice?: string | null;
-  onMigrateImagesToStorage?: () => Promise<void>;
-  onRollbackMigratedImages?: () => Promise<void>;
   hasOutdatedCloudCatalog?: boolean;
   isOfferCountdownEnded?: boolean;
   requestedTab?: { tab: AdminTab; nonce: number } | null;
@@ -185,13 +178,6 @@ export function AdminDashboard({
   failedSyncCount = 0,
   lastSyncStats = null,
   baselineReady = false,
-  base64ImageCount = 0,
-  base64ImageKB = 0,
-  migrationBackupCount = 0,
-  isMigratingImages = false,
-  storageNotice = null,
-  onMigrateImagesToStorage,
-  onRollbackMigratedImages,
   hasOutdatedCloudCatalog = false,
   isOfferCountdownEnded = false,
   requestedTab = null,
@@ -714,54 +700,6 @@ export function AdminDashboard({
                   </span>
                 ) : null}
               </p>
-            )}
-
-            {(base64ImageCount > 0 || migrationBackupCount > 0 || storageNotice) && (
-              <div className="mt-2.5 flex flex-col gap-2 border-t border-black/10 pt-2.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 text-[11px] font-semibold text-[#523E3A]">
-                  {base64ImageCount > 0 ? (
-                    <span>
-                      صور مخزنة كـ Base64 داخل Firestore:{' '}
-                      <strong className="text-[#B80000]">
-                        {base64ImageCount} صورة ({base64ImageKB} KB)
-                      </strong>{' '}
-                      — نقلها إلى Storage يخفض حجم المستند وتكلفة التعديل إلى ≈ 1 Write Unit.
-                    </span>
-                  ) : (
-                    <span className="text-[#3A6B15]">
-                      تم فصل جميع الصور عن مستندات Firestore بنجاح.
-                    </span>
-                  )}
-                  {storageNotice && (
-                    <p className="mt-1 font-bold text-[#B80000] leading-5">{storageNotice}</p>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {base64ImageCount > 0 && onMigrateImagesToStorage && (
-                    <button
-                      type="button"
-                      disabled={isMigratingImages || isSyncingCloud}
-                      onClick={() => void onMigrateImagesToStorage()}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1E0303] px-3.5 py-2 text-[11px] font-bold text-white hover:bg-[#4D8B1E] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                    >
-                      <CloudUpload className="h-3.5 w-3.5 text-[#FDE047]" />
-                      <span>
-                        {isMigratingImages ? 'جارٍ النقل...' : 'نقل تدريجي (3 صور) إلى Storage'}
-                      </span>
-                    </button>
-                  )}
-                  {migrationBackupCount > 0 && onRollbackMigratedImages && (
-                    <button
-                      type="button"
-                      disabled={isMigratingImages || isSyncingCloud}
-                      onClick={() => void onRollbackMigratedImages()}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#1E0303]/20 bg-white px-3 py-2 text-[11px] font-bold text-[#1E0303] hover:bg-[#FAF6F2] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                    >
-                      <span>تراجع عن النقل ({migrationBackupCount})</span>
-                    </button>
-                  )}
-                </div>
-              </div>
             )}
           </div>
         );

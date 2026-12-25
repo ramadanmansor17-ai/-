@@ -325,19 +325,14 @@
     },
     "ProductImage": {
       "title": "ProductImage",
-      "description": "Separated immutable image payload for a product so editing price, name, category, or sortOrder never rewrites large Base64 blobs.",
+      "description": "Separated Base64 image payload for a product so editing price, name, category, or sortOrder never rewrites large Base64 blobs on /products/{productId}.",
       "type": "object",
       "properties": {
-        "id": {
+        "imageBase64": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "imageUrl": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300000
+          "maxLength": 300000,
+          "pattern": "^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$"
         },
         "imageHash": {
           "type": "string",
@@ -350,7 +345,7 @@
           "format": "date-time"
         }
       },
-      "required": ["id", "imageUrl", "imageHash", "updatedAt"]
+      "required": ["imageBase64", "imageHash", "updatedAt"]
     },
     "OfferFlyer": {
       "title": "OfferFlyer",

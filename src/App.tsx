@@ -97,14 +97,10 @@ import {
   type DeltaSyncState,
 } from './lib/deltaSync';
 import {
-  cleanupReplacedStorageImages,
-  countBase64Images,
-  getActiveMigrationBackups,
-  markMigrationBackupRolledBack,
-  migrateBase64ImagesGradually,
-  prepareSyncOpsWithStorageUploads,
-} from './lib/imageMigration';
-import { idbLoadFlyers, idbLoadProducts } from './lib/localIndexedDb';
+  idbLoadFlyers,
+  idbLoadProducts,
+  idbPutCachedProductImage,
+} from './lib/localIndexedDb';
 import {
   isSeparatedImageProduct,
   resolveProductImagesWithCache,
@@ -183,9 +179,6 @@ export default function App() {
   const [hasPendingCloudSync, setHasPendingCloudSync] = useState<boolean>(() => getPendingCloudSync());
   const [deltaSyncState, setDeltaSyncState] = useState<DeltaSyncState>(() => loadDeltaSyncState());
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
-  const [isMigratingImages, setIsMigratingImages] = useState(false);
-  const [migrationBackupCount, setMigrationBackupCount] = useState(0);
-  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [isConnectingCloud, setIsConnectingCloud] = useState(false);
   const [cloudAuthError, setCloudAuthError] = useState<string | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(
@@ -230,6 +223,7 @@ export default function App() {
   const isAdminWithPendingSyncRef = useRef<boolean>(false);
   const deltaSyncStateRef = useRef<DeltaSyncState>(deltaSyncState);
   deltaSyncStateRef.current = deltaSyncState;
+  const productsSnapshotSeqRef = useRef<number>(0);
   const lastActivityMsRef = useRef<number>(Date.now());
   const lastPingMsRef = useRef<number>(0);
 
@@ -358,13 +352,11 @@ export default function App() {
     let active = true;
     void (async () => {
       try {
-        const [idbProducts, idbFlyers, backups] = await Promise.all([
+        const [idbProducts, idbFlyers] = await Promise.all([
           idbLoadProducts(),
           idbLoadFlyers(),
-          getActiveMigrationBackups(),
         ]);
         if (!active) return;
-        setMigrationBackupCount(backups.length);
 
         const curProds = productsRef.current;
         if (idbProducts && idbProducts.length > 0 && curProds.some((p) => !p.imageUrl)) {
@@ -413,11 +405,6 @@ export default function App() {
       active = false;
     };
   }, []);
-
-  const base64ImageStats = useMemo(
-    () => countBase64Images(products, flyers),
-    [products, flyers]
-  );
 
   const [productScheduleNowMs, setProductScheduleNowMs] = useState<number>(() => Date.now());
   const offerSnapshot = useMemo(
@@ -1004,9 +991,11 @@ export default function App() {
             return;
           }
           deferredCloudProductsRef.current = null;
+          const seq = ++productsSnapshotSeqRef.current;
           if (cloudProducts.some(isSeparatedImageProduct)) {
             // Hydrate separated /productImages docs through IndexedDB cache (0 extra reads on cache hit)
             void resolveProductImagesWithCache(cloudProducts).then(({ products: hydrated }) => {
+              if (seq !== productsSnapshotSeqRef.current) return;
               if (isAdminWithPendingSyncRef.current) return;
               if (inFlightProductWritesRef.current > 0 || Date.now() < localProductLockUntilRef.current) {
                 deferredCloudProductsRef.current = hydrated;
@@ -2261,79 +2250,37 @@ export default function App() {
     deferredCloudFlyersRef.current = null;
 
     try {
-      // Phase 0: Upload any new/changed Base64 images to Firebase Storage first (keeps original if Storage isn't active yet)
-      const prep = await prepareSyncOpsWithStorageUploads(plan.ops);
-      if (prep.storageUnavailableMessage) {
-        setStorageNotice(prep.storageUnavailableMessage);
-      } else {
-        setStorageNotice(null);
-      }
-      if (prep.failedUploadKeys.size > 0) {
-        notify(
-          `تعذر رفع ${prep.failedUploadKeys.size} صورة إلى Storage — ستبقى الصور الأصلية محفوظة محلياً بدون فقدان.`,
-          'error'
-        );
-      }
-
-      const opByKey = new Map(prep.ops.map((o) => [o.key, o]));
-      const preparedPlan = {
-        ...plan,
-        ops: prep.ops,
-        phases: {
-          headers: plan.phases.headers.map((o) => opByKey.get(o.key) ?? o),
-          flyers: plan.phases.flyers.map((o) => opByKey.get(o.key) ?? o),
-          products: plan.phases.products.map((o) => opByKey.get(o.key) ?? o),
-          productDeletes: plan.phases.productDeletes,
-          flyerDeletes: plan.phases.flyerDeletes,
-          categoryDeletes: plan.phases.categoryDeletes,
-        },
-      };
-
-      const result = await executeDeltaSyncPlan(preparedPlan, {
+      const result = await executeDeltaSyncPlan(plan, {
         onBatchSucceeded: (succeededOps) => {
-          // Update local product/flyer URLs strictly AFTER Firestore commit succeeds
-          const prodUrlUpdates = new Map<string, string>();
-          const flyerUrlUpdates = new Map<string, string>();
+          // Update local product imageHash/imageRef metadata & IndexedDB cache strictly AFTER Firestore commit succeeds
+          const separatedUpdates = new Map<string, { imageRef: string; imageHash: string }>();
           for (const op of succeededOps) {
-            if (
-              (op.type === 'prod_create' || (op.type === 'prod_update' && !op.skipImageField)) &&
-              !op.product.imageUrl.startsWith('data:')
-            ) {
-              prodUrlUpdates.set(op.id, op.product.imageUrl);
-            } else if (
-              (op.type === 'flyer_create' || (op.type === 'flyer_update' && !op.skipImageField)) &&
-              !op.flyer.imageUrl.startsWith('data:')
-            ) {
-              flyerUrlUpdates.set(op.id, op.flyer.imageUrl);
+            if ((op.type === 'prod_create' || op.type === 'prod_update') && op.separatedImageWrite) {
+              const sw = op.separatedImageWrite;
+              separatedUpdates.set(op.id, {
+                imageRef: sw.productId,
+                imageHash: sw.imageHash,
+              });
+              void idbPutCachedProductImage({
+                productId: sw.productId,
+                imageHash: sw.imageHash,
+                imageBase64: sw.imageBase64,
+                cachedAt: new Date().toISOString(),
+              });
             }
           }
-          if (prodUrlUpdates.size > 0) {
+          if (separatedUpdates.size > 0) {
             const nextProds = productsRef.current.map((p) => {
-              const nextUrl = prodUrlUpdates.get(p.id);
-              return nextUrl && nextUrl !== p.imageUrl ? { ...p, imageUrl: nextUrl } : p;
+              const upd = separatedUpdates.get(p.id);
+              if (!upd) return p;
+              if (p.imageRef === upd.imageRef && p.imageHash === upd.imageHash) return p;
+              return { ...p, imageRef: upd.imageRef, imageHash: upd.imageHash };
             });
             commitProducts(nextProds);
-          }
-          if (flyerUrlUpdates.size > 0) {
-            const nextFlyers = flyersRef.current.map((f) => {
-              const nextUrl = flyerUrlUpdates.get(f.id);
-              return nextUrl && nextUrl !== f.imageUrl ? { ...f, imageUrl: nextUrl } : f;
-            });
-            commitFlyers(nextFlyers);
           }
           updateDeltaSyncState((prev) => applySucceededOpsToState(prev, succeededOps));
         },
       });
-
-      // Phase Final: Delete replaced/removed Storage objects STRICTLY AFTER Firestore commit succeeded
-      if (result.succeededOps.length > 0) {
-        void cleanupReplacedStorageImages(
-          result.succeededOps,
-          productsRef.current,
-          flyersRef.current
-        );
-        void getActiveMigrationBackups().then((list) => setMigrationBackupCount(list.length));
-      }
 
       const failedKeys = result.failedOps.map((op) => op.key);
       const nextStats = {
@@ -2359,12 +2306,8 @@ export default function App() {
         cloudProductIdsRef.current = new Set(productsRef.current.map((p) => p.id));
         cloudFlyerIdsRef.current = new Set(flyersRef.current.map((f) => f.id));
         clearPendingCloudSync();
-        const storagePart =
-          prep.uploadedCount > 0 || prep.reusedCount > 0
-            ? ` • Storage: رفع ${prep.uploadedCount} / معاد استخدام ${prep.reusedCount}`
-            : '';
         notify(
-          `تمت المزامنة بنجاح: ${result.actualWrites} عملية كتابة فعلية (إضافة ${plan.counts.added} • تعديل ${plan.counts.updated + plan.counts.sortOnly} • حذف ${plan.counts.deleted} • متجاهَل ${plan.counts.skipped})${storagePart}.`
+          `تمت المزامنة بنجاح: ${result.actualWrites} عملية كتابة فعلية (إضافة ${plan.counts.added} • تعديل ${plan.counts.updated + plan.counts.sortOnly} • حذف ${plan.counts.deleted} • متجاهَل ${plan.counts.skipped}).`
         );
       } else {
         const msg =
@@ -2409,128 +2352,7 @@ export default function App() {
     scheduleDeferredFlush,
     updateDeltaSyncState,
     commitProducts,
-    commitFlyers,
   ]);
-
-  const handleMigrateImagesToStorage = useCallback(async () => {
-    if (!isCloudAdmin) {
-      notify('يرجى ربط حساب Google للمالك أولاً لنقل الصور إلى Firebase Storage.', 'error');
-      return;
-    }
-    if (isMigratingImages || isSyncingCloud) return;
-    setIsMigratingImages(true);
-    setStorageNotice(null);
-    inFlightProductWritesRef.current += 1;
-    inFlightFlyerWritesRef.current += 1;
-    try {
-      const result = await migrateBase64ImagesGradually({
-        products: productsRef.current,
-        flyers: flyersRef.current,
-        batchSize: 3,
-        onItemMigrated: ({ kind, id, newUrl }) => {
-          if (kind === 'products') {
-            const nextProds = productsRef.current.map((p) =>
-              p.id === id ? { ...p, imageUrl: newUrl } : p
-            );
-            commitProducts(nextProds);
-            updateDeltaSyncState((prev) => ({
-              ...prev,
-              baseline: buildBaselineFromProducts(
-                prev.baseline,
-                nextProds,
-                nextProds.map((p, i) => prev.baseline.products[p.id]?.sortOrder ?? i)
-              ),
-            }));
-          } else {
-            const nextFlyers = flyersRef.current.map((f) =>
-              f.id === id ? { ...f, imageUrl: newUrl } : f
-            );
-            commitFlyers(nextFlyers);
-            updateDeltaSyncState((prev) => ({
-              ...prev,
-              baseline: buildBaselineFromFlyers(
-                prev.baseline,
-                nextFlyers,
-                nextFlyers.map((f, i) => prev.baseline.flyers[f.id]?.sortOrder ?? i)
-              ),
-            }));
-          }
-        },
-      });
-      const backups = await getActiveMigrationBackups();
-      setMigrationBackupCount(backups.length);
-      if (result.stoppedReason) {
-        setStorageNotice(result.stoppedReason);
-        notify(
-          result.migrated > 0
-            ? `تم نقل ${result.migrated} صورة بأمان وتوقفت البقية (${result.remaining}): ${result.stoppedReason}`
-            : result.stoppedReason,
-          'error'
-        );
-      } else if (result.migrated === 0) {
-        notify('لا توجد صور Base64 تحتاج إلى نقل — جميع الصور مفصولة بالفعل.');
-      } else {
-        notify(
-          `تم نقل ${result.migrated} صورة إلى Firebase Storage بنجاح (تبقّى ${result.remaining} للنقل التدريجي).`
-        );
-      }
-    } finally {
-      inFlightProductWritesRef.current = Math.max(0, inFlightProductWritesRef.current - 1);
-      inFlightFlyerWritesRef.current = Math.max(0, inFlightFlyerWritesRef.current - 1);
-      setIsMigratingImages(false);
-    }
-  }, [isCloudAdmin, isMigratingImages, isSyncingCloud, notify, commitProducts, commitFlyers, updateDeltaSyncState]);
-
-  const handleRollbackMigratedImages = useCallback(async () => {
-    const backups = await getActiveMigrationBackups();
-    if (backups.length === 0) {
-      notify('لا توجد نسخ احتياطية للرجوع عنها حالياً.');
-      return;
-    }
-    let restoredProds = 0;
-    let restoredFlyers = 0;
-    const prodBackups = new Map(
-      backups.filter((b) => b.kind === 'products').map((b) => [b.itemId, b])
-    );
-    const flyerBackups = new Map(
-      backups.filter((b) => b.kind === 'flyers').map((b) => [b.itemId, b])
-    );
-
-    if (prodBackups.size > 0) {
-      const nextProds = productsRef.current.map((p) => {
-        const b = prodBackups.get(p.id);
-        if (b && p.imageUrl === b.migratedUrl) {
-          restoredProds += 1;
-          return { ...p, imageUrl: b.originalImageUrl };
-        }
-        return p;
-      });
-      if (restoredProds > 0) commitProducts(nextProds);
-    }
-    if (flyerBackups.size > 0) {
-      const nextFlyers = flyersRef.current.map((f) => {
-        const b = flyerBackups.get(f.id);
-        if (b && f.imageUrl === b.migratedUrl) {
-          restoredFlyers += 1;
-          return { ...f, imageUrl: b.originalImageUrl };
-        }
-        return f;
-      });
-      if (restoredFlyers > 0) commitFlyers(nextFlyers);
-    }
-    for (const b of backups) {
-      await markMigrationBackupRolledBack(b);
-    }
-    setMigrationBackupCount(0);
-    if (restoredProds + restoredFlyers > 0) {
-      markPendingCloudSync();
-      notify(
-        `تم التراجع محلياً واستعادة ${restoredProds + restoredFlyers} صورة أصلية دون أي فقدان. اضغط «مزامنة الآن» فقط إذا أردت إرسالها للسحابة.`
-      );
-    } else {
-      notify('تم تحديث سجل النسخ الاحتياطية (لم تكن هناك صور مطابقة للرجوع عنها).');
-    }
-  }, [notify, commitProducts, commitFlyers, markPendingCloudSync]);
 
   const handleApplyReviewedSellingMethods = async () => {
     const currentProducts = productsRef.current;
@@ -2764,13 +2586,6 @@ export default function App() {
               failedSyncCount={deltaSyncState.failedKeys.length}
               lastSyncStats={deltaSyncState.lastSyncStats}
               baselineReady={baselineReady}
-              base64ImageCount={base64ImageStats.totalCount}
-              base64ImageKB={Math.round(base64ImageStats.estimatedBytes / 1024)}
-              migrationBackupCount={migrationBackupCount}
-              isMigratingImages={isMigratingImages}
-              storageNotice={storageNotice}
-              onMigrateImagesToStorage={handleMigrateImagesToStorage}
-              onRollbackMigratedImages={handleRollbackMigratedImages}
               hasOutdatedCloudCatalog={hasOutdatedCloudCatalog}
               isOfferCountdownEnded={isOfferCountdownEnded}
               requestedTab={requestedAdminTab}

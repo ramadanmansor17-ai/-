@@ -289,10 +289,25 @@ export function hashImageValue(imageUrl: string | undefined | null): string {
   return trimmed ? hashString64(trimmed) : '';
 }
 
-function getShortNonDataImageUrl(imageUrl: string | undefined | null): string | undefined {
-  const trimmed = typeof imageUrl === 'string' ? imageUrl.trim() : '';
-  if (!trimmed || trimmed.startsWith('data:') || trimmed.length > 2000) return undefined;
-  return trimmed;
+export function extractProductMetaForBaseline(product: Product): Record<string, unknown> {
+  const canonical = canonicalizeProductForHash(product);
+  delete canonical.imageUrl;
+  return canonical;
+}
+
+function diffCanonicalMetaFields(
+  prevMeta: Record<string, unknown>,
+  nextMeta: Record<string, unknown>
+): string[] {
+  const keys = new Set([...Object.keys(prevMeta), ...Object.keys(nextMeta)]);
+  const changed: string[] = [];
+  for (const key of keys) {
+    if (key === 'id' || key === 'createdAt') continue;
+    if (stableStringify(prevMeta[key]) !== stableStringify(nextMeta[key])) {
+      changed.push(key);
+    }
+  }
+  return changed.sort();
 }
 
 export interface CloudItemBaseline {
@@ -300,15 +315,16 @@ export interface CloudItemBaseline {
   sortOrder: number;
   createdAt?: string;
   imageHash?: string;
-  /** Short non-Base64 URL (e.g., Firebase Storage URL) so we can delete replaced/removed files post-commit */
-  imageUrl?: string;
+  /** True when the cloud /products/{id} doc currently stores an empty imageUrl (e.g., separated into /productImages) */
+  imageUrlEmpty?: boolean;
+  /** Compact canonical metadata snapshot (excludes imageUrl Base64) for true field-level partial updates */
+  meta?: Record<string, unknown>;
 }
 
 export interface CloudFlyerBaseline {
   hash: string;
   sortOrder: number;
   imageHash?: string;
-  imageUrl?: string;
 }
 
 export interface CloudBaseline {
@@ -501,15 +517,16 @@ export function buildBaselineFromProducts(
   products.forEach((prod, idx) => {
     const id = ensureSyncId(prod.id, 'prod');
     const rawSort = sortOrders && typeof sortOrders[idx] === 'number' ? sortOrders[idx] : idx;
+    const trimmedUrl = typeof prod.imageUrl === 'string' ? prod.imageUrl.trim() : '';
+    const hasDeclaredHash =
+      typeof prod.imageHash === 'string' && /^[a-fA-F0-9]{1,64}$/.test(prod.imageHash.trim());
     nextMap[id] = {
       hash: hashProduct(prod),
       sortOrder: clampInt(rawSort, 100000),
       createdAt: prod.createdAt ? clampStr(prod.createdAt, 60) : undefined,
-      imageHash:
-        typeof prod.imageHash === 'string' && /^[a-fA-F0-9]{1,64}$/.test(prod.imageHash.trim())
-          ? prod.imageHash.trim()
-          : hashImageValue(prod.imageUrl),
-      imageUrl: getShortNonDataImageUrl(prod.imageUrl),
+      imageHash: hasDeclaredHash ? prod.imageHash!.trim() : hashImageValue(trimmedUrl),
+      imageUrlEmpty: !trimmedUrl,
+      meta: extractProductMetaForBaseline(prod),
     };
   });
   return {
@@ -533,7 +550,6 @@ export function buildBaselineFromFlyers(
       hash: hashFlyer(flyer),
       sortOrder: clampInt(rawSort, 10000),
       imageHash: hashImageValue(flyer.imageUrl),
-      imageUrl: getShortNonDataImageUrl(flyer.imageUrl),
     };
   });
   return {
@@ -860,6 +876,12 @@ export function removePendingDeletes(
   };
 }
 
+export interface SeparatedImageWrite {
+  productId: string;
+  imageBase64: string;
+  imageHash: string;
+}
+
 export type SyncOp =
   | {
       key: 'settings:store';
@@ -896,10 +918,12 @@ export type SyncOp =
       sortOrder: number;
       createdAt?: string;
       product: Product;
-      /** When true on prod_update, imageUrl is omitted from the Firestore patch because the image did not change */
+      /** When true on prod_update, imageUrl is strictly omitted from the Firestore patch */
       skipImageField?: boolean;
-      /** Previous Storage URL to delete strictly AFTER the Firestore commit succeeds */
-      previousImageUrl?: string;
+      /** Exact list of changed field keys for true partial updates on prod_update */
+      changedFields?: string[];
+      /** Optional write to /productImages/{productId} when a separated product's image is created/updated */
+      separatedImageWrite?: SeparatedImageWrite;
     }
   | {
       key: string;
@@ -912,7 +936,6 @@ export type SyncOp =
       key: string;
       type: 'prod_delete';
       id: string;
-      previousImageUrl?: string;
     }
   | {
       key: string;
@@ -922,7 +945,6 @@ export type SyncOp =
       sortOrder: number;
       flyer: OfferFlyer;
       skipImageField?: boolean;
-      previousImageUrl?: string;
     }
   | {
       key: string;
@@ -935,7 +957,6 @@ export type SyncOp =
       key: string;
       type: 'flyer_delete';
       id: string;
-      previousImageUrl?: string;
     };
 
 export interface DeltaPlanCounts {
@@ -1121,10 +1142,6 @@ export function computeDeltaPlan(params: {
         sortOrder,
         flyer,
         skipImageField: imageUnchanged,
-        previousImageUrl:
-          !imageUnchanged && base.imageUrl && base.imageUrl !== flyer.imageUrl.trim()
-            ? base.imageUrl
-            : undefined,
       });
       counts.updated += 1;
     } else if (base.sortOrder !== sortOrder) {
@@ -1163,57 +1180,124 @@ export function computeDeltaPlan(params: {
     const base = baseline.products[id];
     const key = `products:${id}`;
 
+    const hasImageRef =
+      typeof normalizedProd.imageRef === 'string' && normalizedProd.imageRef.trim().length > 0;
+    const cleanImageRef = hasImageRef ? ensureSyncId(normalizedProd.imageRef!.trim(), 'prod') : '';
+    const trimmedImg = typeof normalizedProd.imageUrl === 'string' ? normalizedProd.imageUrl.trim() : '';
+    const isBase64Img = trimmedImg.startsWith('data:image/');
+    const imgHash = hashImageValue(trimmedImg);
+    const declaredHash =
+      typeof normalizedProd.imageHash === 'string' &&
+      /^[a-fA-F0-9]{1,64}$/.test(normalizedProd.imageHash.trim())
+        ? normalizedProd.imageHash.trim()
+        : '';
+
     if (!base) {
       if (filterKeys && !filterKeys.has(key)) {
         counts.skipped += 1;
         return;
       }
-      productWrites.push({
-        key,
-        type: 'prod_create',
-        id,
-        hash: h,
-        sortOrder,
-        createdAt: normalizedProd.createdAt,
-        product: normalizedProd,
-      });
+      if (hasImageRef && isBase64Img) {
+        const separatedProd: Product = {
+          ...normalizedProd,
+          imageRef: cleanImageRef,
+          imageHash: imgHash,
+          imageUrl: '',
+        };
+        productWrites.push({
+          key,
+          type: 'prod_create',
+          id,
+          hash: hashProduct(separatedProd),
+          sortOrder,
+          createdAt: separatedProd.createdAt,
+          product: separatedProd,
+          skipImageField: false,
+          separatedImageWrite: {
+            productId: cleanImageRef,
+            imageBase64: trimmedImg,
+            imageHash: imgHash,
+          },
+        });
+      } else {
+        productWrites.push({
+          key,
+          type: 'prod_create',
+          id,
+          hash: h,
+          sortOrder,
+          createdAt: normalizedProd.createdAt,
+          product: normalizedProd,
+        });
+      }
       counts.added += 1;
     } else if (base.hash !== h) {
       if (filterKeys && !filterKeys.has(key)) {
         counts.skipped += 1;
         return;
       }
-      const hasImageRef =
-        typeof normalizedProd.imageRef === 'string' && normalizedProd.imageRef.trim().length > 0;
-      const declaredHash =
-        typeof normalizedProd.imageHash === 'string' &&
-        /^[a-fA-F0-9]{1,64}$/.test(normalizedProd.imageHash.trim())
-          ? normalizedProd.imageHash.trim()
-          : '';
-      const imgHash = hashImageValue(normalizedProd.imageUrl);
+
       const isSeparatedUnchanged =
         hasImageRef &&
         declaredHash.length > 0 &&
-        (!normalizedProd.imageUrl.trim() || imgHash === declaredHash) &&
+        (!trimmedImg || imgHash === declaredHash) &&
         (!base.imageHash || base.imageHash === declaredHash);
-      const imageUnchanged =
-        isSeparatedUnchanged || Boolean(base.imageHash && base.imageHash === imgHash);
-      const baseProductPayload = base.createdAt
+
+      const isSeparatedNewImage =
+        hasImageRef &&
+        isBase64Img &&
+        !isSeparatedUnchanged &&
+        imgHash !== base.imageHash;
+
+      let effectiveProduct: Product = base.createdAt
         ? { ...normalizedProd, createdAt: base.createdAt }
         : normalizedProd;
+      let separatedImageWrite: SeparatedImageWrite | undefined;
+      let skipImageField = false;
+
+      if (isSeparatedUnchanged) {
+        effectiveProduct = { ...effectiveProduct, imageRef: cleanImageRef, imageUrl: '' };
+        skipImageField = true;
+      } else if (isSeparatedNewImage) {
+        effectiveProduct = {
+          ...effectiveProduct,
+          imageRef: cleanImageRef,
+          imageHash: imgHash,
+          imageUrl: '',
+        };
+        separatedImageWrite = {
+          productId: cleanImageRef,
+          imageBase64: trimmedImg,
+          imageHash: imgHash,
+        };
+        // Only write imageUrl: '' if cloud previously held a non-empty inline URL
+        skipImageField = base.imageUrlEmpty === true;
+      } else {
+        const legacyImageUnchanged = Boolean(base.imageHash && base.imageHash === imgHash);
+        skipImageField = legacyImageUnchanged;
+      }
+
+      const effectiveHash = isSeparatedNewImage ? hashProduct(effectiveProduct) : h;
+      let changedFields: string[] | undefined;
+      if (base.meta) {
+        const nextMeta = extractProductMetaForBaseline(effectiveProduct);
+        const diffSet = new Set(diffCanonicalMetaFields(base.meta, nextMeta));
+        if (!skipImageField) diffSet.add('imageUrl');
+        if (base.sortOrder !== sortOrder) diffSet.add('sortOrder');
+        changedFields = Array.from(diffSet).sort();
+      }
+
       productWrites.push({
         key,
         type: 'prod_update',
         id,
-        hash: h,
+        hash: effectiveHash,
         sortOrder,
         createdAt: base.createdAt ?? normalizedProd.createdAt,
-        product: isSeparatedUnchanged ? { ...baseProductPayload, imageUrl: '' } : baseProductPayload,
-        skipImageField: imageUnchanged,
-        previousImageUrl:
-          !imageUnchanged && base.imageUrl && base.imageUrl !== normalizedProd.imageUrl.trim()
-            ? base.imageUrl
-            : undefined,
+        product: effectiveProduct,
+        skipImageField,
+        changedFields,
+        separatedImageWrite,
       });
       counts.updated += 1;
     } else if (base.sortOrder !== sortOrder) {
@@ -1254,7 +1338,6 @@ export function computeDeltaPlan(params: {
       key,
       type: 'prod_delete',
       id,
-      previousImageUrl: baseline.products[id]?.imageUrl,
     });
     counts.deleted += 1;
   });
@@ -1277,7 +1360,6 @@ export function computeDeltaPlan(params: {
       key,
       type: 'flyer_delete',
       id,
-      previousImageUrl: baseline.flyers[id]?.imageUrl,
     });
     counts.deleted += 1;
   });
@@ -1376,19 +1458,28 @@ export function applySucceededOpsToState(
         deletedCats.push(op.id);
         break;
       case 'prod_create':
-      case 'prod_update':
+      case 'prod_update': {
+        const trimmedUrl =
+          typeof op.product.imageUrl === 'string' ? op.product.imageUrl.trim() : '';
+        const hasDeclaredHash =
+          typeof op.product.imageHash === 'string' &&
+          /^[a-fA-F0-9]{1,64}$/.test(op.product.imageHash.trim());
         nextBaseline.products[op.id] = {
           hash: op.hash,
           sortOrder: op.sortOrder,
           createdAt: op.createdAt ?? nextBaseline.products[op.id]?.createdAt,
-          imageHash:
-            typeof op.product.imageHash === 'string' &&
-            /^[a-fA-F0-9]{1,64}$/.test(op.product.imageHash.trim())
-              ? op.product.imageHash.trim()
-              : hashImageValue(op.product.imageUrl),
-          imageUrl: getShortNonDataImageUrl(op.product.imageUrl),
+          imageHash: hasDeclaredHash
+            ? op.product.imageHash!.trim()
+            : op.skipImageField
+              ? nextBaseline.products[op.id]?.imageHash ?? hashImageValue(trimmedUrl)
+              : hashImageValue(trimmedUrl),
+          imageUrlEmpty: op.skipImageField
+            ? nextBaseline.products[op.id]?.imageUrlEmpty ?? !trimmedUrl
+            : !trimmedUrl,
+          meta: extractProductMetaForBaseline(op.product),
         };
         break;
+      }
       case 'prod_sort':
         if (nextBaseline.products[op.id]) {
           nextBaseline.products[op.id] = {
@@ -1407,8 +1498,9 @@ export function applySucceededOpsToState(
         nextBaseline.flyers[op.id] = {
           hash: op.hash,
           sortOrder: op.sortOrder,
-          imageHash: hashImageValue(op.flyer.imageUrl),
-          imageUrl: getShortNonDataImageUrl(op.flyer.imageUrl),
+          imageHash: op.skipImageField
+            ? nextBaseline.flyers[op.id]?.imageHash ?? hashImageValue(op.flyer.imageUrl)
+            : hashImageValue(op.flyer.imageUrl),
         };
         break;
       case 'flyer_sort':

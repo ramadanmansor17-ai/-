@@ -54,6 +54,10 @@ import {
   OperationType,
 } from './firebase';
 import type { DeltaPlan, SyncOp } from './deltaSync';
+import {
+  buildProductImageDocPayload,
+  PRODUCT_IMAGES_COLLECTION,
+} from './productImages';
 
 const FIRESTORE_DOC_ROOT = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/${FIRESTORE_DOC_ROOT}`;
@@ -246,16 +250,15 @@ function sanitizeCategoryPayload(category: Category, sortOrder: number): Documen
 function sanitizeProductPayload(
   product: Product,
   sortOrder: number,
-  forUpdate = false
+  forUpdate = false,
+  skipImageField = false
 ): DocumentData {
   const id = ensureValidId(product.id, 'prod');
   const categoryId = ensureValidId(product.categoryId, 'cat');
   const safeName = clampStr(product.name, 200, 'منتج') || 'منتج';
-  const imageUrl = assertSafeProductImageUrl(product.imageUrl, safeName);
 
   const payload: DocumentData = {
     id,
-    imageUrl,
     name: safeName,
     price: clampNonNegNum(product.price, 0),
     categoryId,
@@ -266,6 +269,10 @@ function sanitizeProductPayload(
     createdAt: clampStr(product.createdAt, 60, new Date().toISOString()),
     updatedAt: serverTimestamp(),
   };
+
+  if (!skipImageField) {
+    payload.imageUrl = assertSafeProductImageUrl(product.imageUrl, safeName);
+  }
 
   if (typeof product.imageRef === 'string' && product.imageRef.trim().length > 0) {
     payload.imageRef = ensureValidId(product.imageRef.trim(), 'prod');
@@ -1823,69 +1830,135 @@ export async function syncFullCatalogToCloud(
 
 // ==================== DELTA SYNC BATCH EXECUTOR ====================
 
-function buildRestWriteForSyncOp(op: SyncOp): Record<string, unknown> {
+/**
+ * Builds a minimal field-level partial update payload for `prod_update`.
+ * When `op.changedFields` is present, strictly sends ONLY changed keys + `updatedAt`,
+ * and never includes `imageUrl` when `op.skipImageField` is true.
+ */
+export function buildProductUpdatePayload(
+  op: Extract<SyncOp, { type: 'prod_create' | 'prod_update' }>
+): DocumentData {
+  const fullPayload = sanitizeProductPayload(
+    op.product,
+    op.sortOrder,
+    true,
+    Boolean(op.skipImageField)
+  );
+  delete fullPayload.createdAt;
+  if (op.skipImageField) {
+    delete fullPayload.imageUrl;
+  }
+
+  if (!Array.isArray(op.changedFields)) {
+    return fullPayload;
+  }
+
+  const partial: DocumentData = {};
+  for (const field of op.changedFields) {
+    if (field === 'id' || field === 'createdAt' || field === 'updatedAt') continue;
+    if (field === 'imageUrl' && op.skipImageField) continue;
+    if (Object.prototype.hasOwnProperty.call(fullPayload, field)) {
+      partial[field] = fullPayload[field];
+    } else {
+      partial[field] = deleteField();
+    }
+  }
+  partial.updatedAt = serverTimestamp();
+  return partial;
+}
+
+export function buildRestWritesForSyncOp(op: SyncOp): Record<string, unknown>[] {
   switch (op.type) {
     case 'settings_set': {
       const payload = sanitizeSettingsPayload(op.settings);
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/settings/store`,
-          fields: toFirestoreRestFields(payload),
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/settings/store`,
+            fields: toFirestoreRestFields(payload),
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     }
     case 'cat_create': {
       const payload = sanitizeCategoryPayload(op.category, op.sortOrder);
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
-          fields: toFirestoreRestFields(payload),
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
+            fields: toFirestoreRestFields(payload),
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     }
     case 'cat_update': {
       const payload = sanitizeCategoryPayload(op.category, op.sortOrder);
       delete payload.createdAt;
       const fields = toFirestoreRestFields(payload);
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
-          fields,
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
+            fields,
+          },
+          updateMask: { fieldPaths: Object.keys(fields) },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateMask: { fieldPaths: Object.keys(fields) },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     }
     case 'cat_sort':
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
-          fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 10000)) } },
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/categories/${op.id}`,
+            fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 10000)) } },
+          },
+          updateMask: { fieldPaths: ['sortOrder'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateMask: { fieldPaths: ['sortOrder'] },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     case 'cat_delete':
-      return { delete: `${FIRESTORE_DOC_ROOT}/categories/${op.id}` };
+      return [{ delete: `${FIRESTORE_DOC_ROOT}/categories/${op.id}` }];
 
     case 'prod_create': {
-      const payload = sanitizeProductPayload(op.product, op.sortOrder, false);
-      return {
+      const writes: Record<string, unknown>[] = [];
+      if (op.separatedImageWrite) {
+        const sw = op.separatedImageWrite;
+        const imgPayload = buildProductImageDocPayload(sw.productId, sw.imageBase64);
+        writes.push({
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/${PRODUCT_IMAGES_COLLECTION}/${ensureValidId(sw.productId, 'prod')}`,
+            fields: toFirestoreRestFields(imgPayload),
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        });
+      }
+      const payload = sanitizeProductPayload(op.product, op.sortOrder, false, false);
+      writes.push({
         update: {
           name: `${FIRESTORE_DOC_ROOT}/products/${op.id}`,
           fields: toFirestoreRestFields(payload),
         },
         updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      });
+      return writes;
     }
     case 'prod_update': {
-      const payload = sanitizeProductPayload(op.product, op.sortOrder, true);
-      delete payload.createdAt;
-      if (op.skipImageField) {
-        delete payload.imageUrl;
+      const writes: Record<string, unknown>[] = [];
+      if (op.separatedImageWrite) {
+        const sw = op.separatedImageWrite;
+        const imgPayload = buildProductImageDocPayload(sw.productId, sw.imageBase64);
+        writes.push({
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/${PRODUCT_IMAGES_COLLECTION}/${ensureValidId(sw.productId, 'prod')}`,
+            fields: toFirestoreRestFields(imgPayload),
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        });
       }
+      const payload = buildProductUpdatePayload(op);
       const fields = toFirestoreRestFields(payload);
       const maskPaths = new Set<string>(Object.keys(fields));
       for (const [k, v] of Object.entries(payload)) {
@@ -1893,36 +1966,41 @@ function buildRestWriteForSyncOp(op: SyncOp): Record<string, unknown> {
           maskPaths.add(k); // deleteField() sentinel -> omitted in `fields` but present in `updateMask` clears it
         }
       }
-      return {
+      writes.push({
         update: {
           name: `${FIRESTORE_DOC_ROOT}/products/${op.id}`,
           fields,
         },
         updateMask: { fieldPaths: Array.from(maskPaths) },
         updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      });
+      return writes;
     }
     case 'prod_sort':
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/products/${op.id}`,
-          fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 100000)) } },
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/products/${op.id}`,
+            fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 100000)) } },
+          },
+          updateMask: { fieldPaths: ['sortOrder'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateMask: { fieldPaths: ['sortOrder'] },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     case 'prod_delete':
-      return { delete: `${FIRESTORE_DOC_ROOT}/products/${op.id}` };
+      return [{ delete: `${FIRESTORE_DOC_ROOT}/products/${op.id}` }];
 
     case 'flyer_create': {
       const payload = sanitizeFlyerPayload(op.flyer, op.sortOrder, false);
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
-          fields: toFirestoreRestFields(payload),
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
+            fields: toFirestoreRestFields(payload),
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     }
     case 'flyer_update': {
       const payload = sanitizeFlyerPayload(op.flyer, op.sortOrder, true);
@@ -1932,27 +2010,35 @@ function buildRestWriteForSyncOp(op: SyncOp): Record<string, unknown> {
       const fields = toFirestoreRestFields(payload);
       const maskPaths = new Set<string>(Object.keys(fields));
       if (!op.flyer.categoryId) maskPaths.add('categoryId');
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
-          fields,
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
+            fields,
+          },
+          updateMask: { fieldPaths: Array.from(maskPaths) },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateMask: { fieldPaths: Array.from(maskPaths) },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     }
     case 'flyer_sort':
-      return {
-        update: {
-          name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
-          fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 10000)) } },
+      return [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}`,
+            fields: { sortOrder: { integerValue: String(clampInt(op.sortOrder, 10000)) } },
+          },
+          updateMask: { fieldPaths: ['sortOrder'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
-        updateMask: { fieldPaths: ['sortOrder'] },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      };
+      ];
     case 'flyer_delete':
-      return { delete: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}` };
+      return [{ delete: `${FIRESTORE_DOC_ROOT}/flyers/${op.id}` }];
   }
+}
+
+function getSyncOpWriteCount(op: SyncOp): number {
+  return (op.type === 'prod_create' || op.type === 'prod_update') && op.separatedImageWrite ? 2 : 1;
 }
 
 function estimateSyncOpBytes(op: SyncOp): number {
@@ -1960,10 +2046,16 @@ function estimateSyncOpBytes(op: SyncOp): number {
     case 'settings_set':
       return 2048;
     case 'prod_create':
-      return 1024 + (op.product.imageUrl?.length || 0) * 2 + (op.product.description?.length || 0) * 2;
+      return (
+        1024 +
+        (op.separatedImageWrite ? op.separatedImageWrite.imageBase64.length * 2 + 512 : 0) +
+        (op.product.imageUrl?.length || 0) * 2 +
+        (op.product.description?.length || 0) * 2
+      );
     case 'prod_update':
       return (
         1024 +
+        (op.separatedImageWrite ? op.separatedImageWrite.imageBase64.length * 2 + 512 : 0) +
         (op.skipImageField ? 0 : (op.product.imageUrl?.length || 0) * 2) +
         (op.product.description?.length || 0) * 2
       );
@@ -1982,16 +2074,23 @@ function estimateSyncOpBytes(op: SyncOp): number {
 function packSyncOpsIntoBatches(ops: SyncOp[]): SyncOp[][] {
   const batches: SyncOp[][] = [];
   let current: SyncOp[] = [];
+  let writeOps = 0;
   let bytes = 0;
 
   for (const op of ops) {
     const est = estimateSyncOpBytes(op);
-    if (current.length > 0 && (current.length >= MAX_BATCH_OPS || bytes + est > MAX_BATCH_BYTES)) {
+    const opWrites = getSyncOpWriteCount(op);
+    if (
+      current.length > 0 &&
+      (writeOps + opWrites > MAX_BATCH_OPS || bytes + est > MAX_BATCH_BYTES)
+    ) {
       batches.push(current);
       current = [];
+      writeOps = 0;
       bytes = 0;
     }
     current.push(op);
+    writeOps += opWrites;
     bytes += est;
   }
   if (current.length > 0) batches.push(current);
@@ -2021,16 +2120,29 @@ function applySyncOpToWriteBatch(batch: ReturnType<typeof writeBatch>, op: SyncO
     case 'cat_delete':
       batch.delete(doc(db, 'categories', op.id));
       return;
-    case 'prod_create':
-      batch.set(doc(db, 'products', op.id), sanitizeProductPayload(op.product, op.sortOrder, false));
-      return;
-    case 'prod_update': {
-      const payload = sanitizeProductPayload(op.product, op.sortOrder, true);
-      delete payload.createdAt;
-      if (op.skipImageField) {
-        delete payload.imageUrl;
+    case 'prod_create': {
+      if (op.separatedImageWrite) {
+        const sw = op.separatedImageWrite;
+        batch.set(
+          doc(db, PRODUCT_IMAGES_COLLECTION, ensureValidId(sw.productId, 'prod')),
+          buildProductImageDocPayload(sw.productId, sw.imageBase64)
+        );
       }
-      batch.update(doc(db, 'products', op.id), payload);
+      batch.set(
+        doc(db, 'products', op.id),
+        sanitizeProductPayload(op.product, op.sortOrder, false, false)
+      );
+      return;
+    }
+    case 'prod_update': {
+      if (op.separatedImageWrite) {
+        const sw = op.separatedImageWrite;
+        batch.set(
+          doc(db, PRODUCT_IMAGES_COLLECTION, ensureValidId(sw.productId, 'prod')),
+          buildProductImageDocPayload(sw.productId, sw.imageBase64)
+        );
+      }
+      batch.update(doc(db, 'products', op.id), buildProductUpdatePayload(op));
       return;
     }
     case 'prod_sort':
@@ -2068,7 +2180,7 @@ function applySyncOpToWriteBatch(batch: ReturnType<typeof writeBatch>, op: SyncO
 async function restCommitDeltaBatch(ops: SyncOp[]): Promise<void> {
   if (ops.length === 0) return;
   const token = await getOwnerIdTokenOrThrow();
-  const writes = ops.map((op) => buildRestWriteForSyncOp(op));
+  const writes = ops.flatMap((op) => buildRestWritesForSyncOp(op));
   const res = await withTimeout(
     fetch(`${FIRESTORE_REST_BASE}:commit`, {
       method: 'POST',
@@ -2160,10 +2272,17 @@ export async function executeDeltaSyncPlan(
       }
 
       try {
-        // Validate image URLs before attempting commit so invalid payloads never waste a write
+        // Validate image payloads before attempting commit so invalid payloads never waste a write
         for (const op of batchOps) {
-          if (op.type === 'prod_create' || (op.type === 'prod_update' && !op.skipImageField)) {
-            assertSafeProductImageUrl(op.product.imageUrl, clampStr(op.product.name, 200, 'منتج'));
+          if (op.type === 'prod_create' || op.type === 'prod_update') {
+            if (op.separatedImageWrite) {
+              buildProductImageDocPayload(
+                op.separatedImageWrite.productId,
+                op.separatedImageWrite.imageBase64
+              );
+            } else if (!op.skipImageField) {
+              assertSafeProductImageUrl(op.product.imageUrl, clampStr(op.product.name, 200, 'منتج'));
+            }
           } else if (op.type === 'flyer_create' || (op.type === 'flyer_update' && !op.skipImageField)) {
             assertSafeFlyerImageUrl(op.flyer.imageUrl, clampStr(op.flyer.title, 200, 'صفحة عروض'));
           }
@@ -2210,8 +2329,9 @@ export async function executeDeltaSyncPlan(
       }
     }
 
+    const actualWrites = succeededOps.reduce((sum, op) => sum + getSyncOpWriteCount(op), 0);
     return {
-      actualWrites: succeededOps.length,
+      actualWrites,
       succeededOps,
       failedOps,
       errorMessage: firstError ? formatCloudSyncErrorArabic(firstError) : undefined,
