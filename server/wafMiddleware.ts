@@ -13,7 +13,7 @@ const XSS_PATTERN =
   /(<\s*script\b|<\/\s*script\s*>|javascript\s*:|vbscript\s*:|\bon(error|load|click|mouseover|focus|submit|toggle)\s*=|<\s*iframe\b|<\s*svg\b[^>]*\bon)/i;
 
 const SQLI_PATTERN =
-  /(\bunion\b\s+\bselect\b|\bselect\b.+\bfrom\b.+\bwhere\b|\bor\b\s+1\s*=\s*1\b|;\s*(drop|truncate|alter|delete|insert|update)\s+\b|sleep\s*\(\s*\d+\s*\)|waitfor\s+delay\b|benchmark\s*\()/i;
+  /(\bunion\b\s+(all\s+)?\bselect\b|\bselect\b\s+[*a-z0-9_.,\s]+\s+\bfrom\b\s+[a-z0-9_."`]+\s+\bwhere\b|'\s*or\s+'?1'?\s*=\s*'?1|\bor\b\s+1\s*=\s*1\s*(--|#|;)|;\s*(drop|truncate|alter|delete|insert|update)\s+(table|database|from|into)\b|sleep\s*\(\s*\d+\s*\)|waitfor\s+delay\b|benchmark\s*\()/i;
 
 const CMD_INJECTION_PATTERN =
   /(;\s*(cat|ls|id|whoami|uname|curl|wget|nc|bash|sh|python|perl)\b|\|\s*(bash|sh|nc|curl|wget)\b|\$\(\s*(cat|id|whoami|curl|wget|sh|bash)\b|\/etc\/passwd\b|\/bin\/(sh|bash)\b)/i;
@@ -64,8 +64,7 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
     'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()'
   );
 
-  // Apply Content-Security-Policy on page responses.
-  // In production builds, drop 'unsafe-eval' and 'unsafe-inline' from script-src (index.html has zero inline scripts).
+  // Apply Content-Security-Policy on page responses and strict deny-all CSP on API responses.
   if (!req.path.startsWith('/api/')) {
     const scriptSrc = IS_PROD
       ? "script-src 'self' https://apis.google.com https://accounts.google.com https://www.gstatic.com"
@@ -83,6 +82,24 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
       "form-action 'self'",
     ].join('; ');
     res.setHeader('Content-Security-Policy', csp);
+  } else {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    res.setHeader('Cache-Control', 'no-store');
+    // Strict CORS allowlist for API routes (never wildcard *)
+    const reqOrigin = req.headers.origin;
+    if (typeof reqOrigin === 'string' && reqOrigin.trim()) {
+      const normalized = normalizeOrigin(reqOrigin);
+      const allowed = getAllowedOrigins(req);
+      if (normalized && allowed.has(normalized)) {
+        res.setHeader('Access-Control-Allow-Origin', normalized);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      } else if (req.method === 'OPTIONS') {
+        res.status(403).end();
+        return;
+      }
+    }
   }
 
   next();
@@ -237,9 +254,58 @@ export function wafInspectMiddleware(req: Request, res: Response, next: NextFunc
   next();
 }
 
+function normalizeOrigin(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    // URL.origin normalizes scheme, lowercase hostname, and omits default ports (:80 / :443)
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function getAllowedOrigins(req: Request): Set<string> {
+  const allowed = new Set<string>();
+
+  // 1. Explicit environment allowlist (comma-separated full origins: scheme + host + optional port)
+  const extraOrigins = process.env.ALLOWED_ORIGINS?.trim();
+  if (extraOrigins) {
+    for (const part of extraOrigins.split(',')) {
+      const origin = normalizeOrigin(part);
+      if (origin) allowed.add(origin);
+    }
+  }
+
+  // 2. Configured APP_URL origin
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && appUrl !== 'MY_APP_URL') {
+    const origin = normalizeOrigin(appUrl);
+    if (origin) allowed.add(origin);
+  }
+
+  // 3. Same-origin request Host header (never blindly trust attacker-controlled X-Forwarded-Host)
+  const host = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (host && /^[a-zA-Z0-9.:[\]-]+$/.test(host)) {
+    const isProdRuntime = process.env.NODE_ENV === 'production';
+    const protoHeader = req.headers['x-forwarded-proto'];
+    const proxyProto =
+      typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim().toLowerCase() : '';
+    const scheme = isProdRuntime ? 'https' : proxyProto === 'https' || req.secure ? 'https' : 'http';
+    const sameOrigin = normalizeOrigin(`${scheme}://${host}`);
+    if (sameOrigin) allowed.add(sameOrigin);
+  }
+
+  return allowed;
+}
+
 /**
- * Verifies same-origin / non-forged Origin or Referer on mutating Admin endpoints to defeat CSRF.
- * Supports reverse-proxy deployments (AI Studio / Cloud Run / Cloudflare) via X-Forwarded-Host and APP_URL.
+ * Strict CSRF protection on mutating Admin endpoints:
+ * - Allows safe methods (GET, HEAD, OPTIONS).
+ * - Requires Origin or Referer on mutating requests (denies missing headers).
+ * - Validates full origin (protocol + host + port) against APP_URL, ALLOWED_ORIGINS, and exact same-origin Host.
+ * - Never blindly trusts client-supplied X-Forwarded-Host.
  */
 export function enforceSameOriginCsrf(req: Request, res: Response, next: NextFunction): void {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
@@ -247,53 +313,96 @@ export function enforceSameOriginCsrf(req: Request, res: Response, next: NextFun
     return;
   }
 
-  const allowedHosts = new Set<string>();
-  const addHost = (raw: string | undefined) => {
-    if (!raw) return;
-    const clean = raw.split(',')[0].trim().toLowerCase();
-    if (clean) allowedHosts.add(clean);
-  };
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  const sourceHeader = originHeader || refererHeader;
+  const ip = getClientIp(req);
 
-  addHost(typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined);
-  addHost(typeof req.headers.host === 'string' ? req.headers.host : undefined);
-
-  const appUrl = process.env.APP_URL?.trim();
-  if (appUrl && appUrl !== 'MY_APP_URL') {
-    try {
-      addHost(new URL(appUrl).host);
-    } catch {
-      // ignore invalid APP_URL
-    }
+  if (!sourceHeader) {
+    appendSecurityLog({
+      category: 'waf_block',
+      action: 'csrf_missing_origin',
+      actor: 'visitor',
+      ip,
+      severity: 'warning',
+      details: `رفض طلب إداري معدّل لغياب رأسي Origin وReferer (${req.method} ${req.path}).`,
+    });
+    res.status(403).json({
+      error: 'تعذّر التحقق من مصدر الطلب الإداري (Origin/Referer مطلوب).',
+      code: 'CSRF_ORIGIN_REQUIRED',
+    });
+    return;
   }
 
-  const origin = req.headers.origin;
-  const referer = req.headers.referer;
-  const sourceHeader = typeof origin === 'string' ? origin : typeof referer === 'string' ? referer : '';
+  const sourceOrigin = normalizeOrigin(sourceHeader);
+  if (!sourceOrigin) {
+    res.status(403).json({ error: 'رأس مصدر الطلب غير صالح.', code: 'CSRF_INVALID' });
+    return;
+  }
 
-  if (sourceHeader && allowedHosts.size > 0) {
-    try {
-      const parsed = new URL(sourceHeader);
-      const sourceHost = parsed.host.toLowerCase();
-      if (!allowedHosts.has(sourceHost)) {
-        const ip = getClientIp(req);
-        appendSecurityLog({
-          category: 'waf_block',
-          action: 'csrf_origin_mismatch',
-          actor: 'visitor',
-          ip,
-          severity: 'critical',
-          details: `رفض طلب CSRF محتمل من مصدر غير مطابق (${parsed.host} -> ${req.path}).`,
-        });
-        res.status(403).json({ error: 'مصدر الطلب غير مصرح به (CSRF Protection).', code: 'CSRF_BLOCKED' });
-        return;
-      }
-    } catch {
-      res.status(403).json({ error: 'رأس مصدر الطلب غير صالح.', code: 'CSRF_INVALID' });
-      return;
-    }
+  const allowedOrigins = getAllowedOrigins(req);
+  if (!allowedOrigins.has(sourceOrigin)) {
+    appendSecurityLog({
+      category: 'waf_block',
+      action: 'csrf_origin_mismatch',
+      actor: 'visitor',
+      ip,
+      severity: 'critical',
+      details: `رفض طلب CSRF محتمل من مصدر غير مصرح به (${sourceOrigin} -> ${req.path}).`,
+    });
+    pushSecurityAlert({
+      severity: 'warning',
+      category: 'csrf',
+      ip,
+      title: 'حظر طلب إداري من مصدر غير مصرح به',
+      message: `تم رفض طلب ${req.method} على ${req.path} قادم من ${sourceOrigin}.`,
+    });
+    res.status(403).json({ error: 'مصدر الطلب غير مصرح به (CSRF Protection).', code: 'CSRF_BLOCKED' });
+    return;
   }
 
   next();
+}
+
+export interface RateLimitStore {
+  hit(key: string, windowMs: number, max: number, now: number): {
+    allowed: boolean;
+    remaining: number;
+    retryAfterSec: number;
+    count: number;
+  };
+}
+
+class InMemoryRateLimitStore implements RateLimitStore {
+  private readonly buckets = new Map<string, number[]>();
+
+  hit(key: string, windowMs: number, max: number, now: number) {
+    const prev = this.buckets.get(key) || [];
+    const active = prev.filter((ts) => now - ts < windowMs);
+
+    if (active.length >= max) {
+      const retryAfterSec = Math.max(1, Math.ceil((active[0] + windowMs - now) / 1000));
+      return { allowed: false, remaining: 0, retryAfterSec, count: active.length };
+    }
+
+    active.push(now);
+    this.buckets.set(key, active);
+
+    if (this.buckets.size > 3000) {
+      for (const [k, list] of this.buckets.entries()) {
+        const fresh = list.filter((ts) => now - ts < windowMs);
+        if (fresh.length === 0) this.buckets.delete(k);
+        else this.buckets.set(k, fresh);
+      }
+    }
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, max - active.length),
+      retryAfterSec: 0,
+      count: active.length,
+    };
+  }
 }
 
 export function createRateLimiter(options: {
@@ -301,24 +410,25 @@ export function createRateLimiter(options: {
   windowMs: number;
   max: number;
   message: string;
+  keyFn?: (req: Request) => string;
+  store?: RateLimitStore;
 }) {
-  const buckets = new Map<string, number[]>();
+  const store = options.store ?? new InMemoryRateLimitStore();
 
   return (req: Request, res: Response, next: NextFunction): void => {
     const ip = getClientIp(req);
+    const key = options.keyFn ? options.keyFn(req) : ip;
     const now = Date.now();
-    const prev = buckets.get(ip) || [];
-    const active = prev.filter((ts) => now - ts < options.windowMs);
+    const result = store.hit(`${options.name}:${key}`, options.windowMs, options.max, now);
 
     res.setHeader('X-RateLimit-Limit', String(options.max));
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.max - active.length)));
+    res.setHeader('X-RateLimit-Remaining', String(result.remaining));
 
-    if (active.length >= options.max) {
-      const retryAfterSec = Math.max(1, Math.ceil((active[0] + options.windowMs - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
 
       // Log severe bursts without flooding disk on every single retry
-      if (active.length === options.max) {
+      if (result.count === options.max) {
         appendSecurityLog({
           category: 'rate_limit',
           action: `rate_limit_${options.name}`,
@@ -332,20 +442,9 @@ export function createRateLimiter(options: {
       res.status(429).json({
         error: options.message,
         code: 'RATE_LIMITED',
-        retryAfterSec,
+        retryAfterSec: result.retryAfterSec,
       });
       return;
-    }
-
-    active.push(now);
-    buckets.set(ip, active);
-
-    if (buckets.size > 3000) {
-      for (const [k, list] of buckets.entries()) {
-        const fresh = list.filter((ts) => now - ts < options.windowMs);
-        if (fresh.length === 0) buckets.delete(k);
-        else buckets.set(k, fresh);
-      }
     }
 
     next();

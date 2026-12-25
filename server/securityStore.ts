@@ -6,7 +6,7 @@ import {
   buildTotpOtpAuthUri,
   generateBase32Secret,
   generateRecoveryCodes,
-  verifyTotpCode,
+  verifyTotpCodeWithStep,
 } from './totp.ts';
 
 const SECURITY_DIR = path.resolve(process.cwd(), '.security');
@@ -78,6 +78,7 @@ interface StoredCredentials {
   twoFactorEnabled: boolean;
   twoFactorSecretEnc?: string;
   pendingTwoFactorSecretEnc?: string;
+  lastUsedTotpStep?: number;
   recoveryCodeHashes: string[];
   updatedAt: string;
 }
@@ -116,6 +117,15 @@ function ensureSecurityDirectories(): void {
   if (!fs.existsSync(BACKUPS_DIR)) {
     fs.mkdirSync(BACKUPS_DIR, { recursive: true, mode: 0o700 });
   }
+  try {
+    fs.chmodSync(SECURITY_DIR, 0o700);
+    fs.chmodSync(BACKUPS_DIR, 0o700);
+    for (const f of [CREDENTIALS_FILE, SECURITY_STATE_FILE, MASTER_KEY_FILE]) {
+      if (fs.existsSync(f)) fs.chmodSync(f, 0o600);
+    }
+  } catch {
+    // ignore chmod errors on filesystems without POSIX permissions
+  }
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
@@ -125,9 +135,61 @@ function atomicWriteJson(filePath: string, data: unknown): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+function isWeakSecretValue(secret: string): boolean {
+  if (secret.length < 32) return true;
+  if (/^(.)\1+$/.test(secret)) return true;
+  const lower = secret.toLowerCase();
+  if (lower.includes('changeme') || lower.includes('example') || lower.startsWith('my_')) return true;
+  const uniqueChars = new Set(secret).size;
+  return uniqueChars < 8;
+}
+
+export function validateProductionSecurityConfig(): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) return { ok: true, errors };
+
+  const sessionSecret = process.env.ADMIN_SESSION_SECRET?.trim() || '';
+  if (!sessionSecret || isWeakSecretValue(sessionSecret)) {
+    errors.push(
+      'ADMIN_SESSION_SECRET مفقود أو ضعيف في بيئة الإنتاج (يجب أن يكون ثابتاً وعشوائياً بطول 32 حرفاً على الأقل).'
+    );
+  }
+
+  const envPlain = process.env.ADMIN_PASSWORD?.trim();
+  if (envPlain) {
+    errors.push(
+      'لا يُسمح باستخدام ADMIN_PASSWORD النصي في بيئة الإنتاج. استخدم ADMIN_PASSWORD_HASH بصيغة scrypt بدلاً منه.'
+    );
+  }
+
+  const envHash = process.env.ADMIN_PASSWORD_HASH?.trim();
+  if (envHash && !SCRYPT_HASH_REGEX.test(envHash)) {
+    errors.push(
+      'قيمة ADMIN_PASSWORD_HASH في بيئة الإنتاج لا تطابق الصيغة المطلوبة scrypt:<64hex>:<128hex>.'
+    );
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+function getEffectiveEnvSessionSecret(): string | null {
+  const envSecret = process.env.ADMIN_SESSION_SECRET?.trim() || '';
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd) {
+    if (!envSecret || isWeakSecretValue(envSecret)) return null;
+    return envSecret;
+  }
+  return envSecret && envSecret.length >= 16 ? envSecret : null;
+}
+
 function hasEnvMasterSecret(): boolean {
-  const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
-  return Boolean(envSecret && envSecret.length >= 16);
+  return getEffectiveEnvSessionSecret() !== null;
+}
+
+export function isAdminSessionSecretReady(): boolean {
+  if (process.env.NODE_ENV !== 'production') return true;
+  return getEffectiveEnvSessionSecret() !== null;
 }
 
 export function getVaultKeyMode(): 'env' | 'vault' {
@@ -135,9 +197,12 @@ export function getVaultKeyMode(): 'env' | 'vault' {
 }
 
 function getMasterKey(): Buffer {
-  const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
-  if (envSecret && envSecret.length >= 16) {
+  const envSecret = getEffectiveEnvSessionSecret();
+  if (envSecret) {
     return crypto.createHash('sha256').update(`emran-master:${envSecret}`).digest();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ADMIN_SESSION_SECRET مفقود أو ضعيف في بيئة الإنتاج — تم إيقاف استخدام مفتاح ملف محلي مؤقت.');
   }
   ensureSecurityDirectories();
   if (fs.existsSync(MASTER_KEY_FILE)) {
@@ -152,7 +217,7 @@ function getMasterKey(): Buffer {
 }
 
 function saveVaultMasterKeyHex(hex: string): void {
-  if (hasEnvMasterSecret()) return;
+  if (hasEnvMasterSecret() || process.env.NODE_ENV === 'production') return;
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) return;
   ensureSecurityDirectories();
   const tmpPath = `${MASTER_KEY_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -160,13 +225,18 @@ function saveVaultMasterKeyHex(hex: string): void {
   fs.renameSync(tmpPath, MASTER_KEY_FILE);
 }
 
-const SESSION_SIGNING_KEY = (() => {
-  const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
-  if (envSecret && envSecret.length >= 16) {
+const EPHEMERAL_DEV_SIGNING_KEY = crypto.randomBytes(32);
+
+function getSessionSigningKey(): Buffer {
+  const envSecret = getEffectiveEnvSessionSecret();
+  if (envSecret) {
     return crypto.createHash('sha256').update(`emran-session:${envSecret}`).digest();
   }
-  return crypto.randomBytes(32);
-})();
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ADMIN_SESSION_SECRET مفقود أو ضعيف في بيئة الإنتاج — لا يُسمح بمفتاح جلسات عشوائي مؤقت.');
+  }
+  return EPHEMERAL_DEV_SIGNING_KEY;
+}
 
 function encryptAtRest(plaintext: string): string {
   const key = getMasterKey();
@@ -247,6 +317,10 @@ function readCredentials(): StoredCredentials | null {
       twoFactorEnabled: Boolean(parsed.twoFactorEnabled),
       twoFactorSecretEnc: parsed.twoFactorSecretEnc,
       pendingTwoFactorSecretEnc: parsed.pendingTwoFactorSecretEnc,
+      lastUsedTotpStep:
+        typeof parsed.lastUsedTotpStep === 'number' && Number.isInteger(parsed.lastUsedTotpStep)
+          ? parsed.lastUsedTotpStep
+          : undefined,
       recoveryCodeHashes: Array.isArray(parsed.recoveryCodeHashes) ? parsed.recoveryCodeHashes : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
@@ -341,12 +415,67 @@ export function pushSecurityAlert(alert: Omit<SecurityAlert, 'id' | 'timestamp' 
   return item;
 }
 
-// In-memory active sessions and 2FA pending challenges
-const activeSessions = new Map<string, ActiveSession>();
+// Pluggable session & revocation store (in-memory for single-node; replaceable with Redis in multi-instance setups)
+export interface SessionStoreAdapter {
+  getSession(id: string): ActiveSession | undefined;
+  setSession(id: string, session: ActiveSession): void;
+  deleteSession(id: string): boolean;
+  revokeSession(id: string, expiresAt: number): void;
+  isRevoked(id: string, now: number): boolean;
+  entries(): IterableIterator<[string, ActiveSession]>;
+  clear(): void;
+}
+
+class InMemorySessionStore implements SessionStoreAdapter {
+  private readonly sessions = new Map<string, ActiveSession>();
+  private readonly revoked = new Map<string, number>();
+
+  getSession(id: string) {
+    return this.sessions.get(id);
+  }
+  setSession(id: string, session: ActiveSession) {
+    this.sessions.set(id, session);
+  }
+  deleteSession(id: string) {
+    return this.sessions.delete(id);
+  }
+  revokeSession(id: string, expiresAt: number) {
+    this.sessions.delete(id);
+    this.revoked.set(id, expiresAt);
+    if (this.revoked.size > 2000) {
+      const now = Date.now();
+      for (const [k, exp] of this.revoked.entries()) {
+        if (now > exp) this.revoked.delete(k);
+      }
+    }
+  }
+  isRevoked(id: string, now: number) {
+    const exp = this.revoked.get(id);
+    if (!exp) return false;
+    if (now > exp) {
+      this.revoked.delete(id);
+      return false;
+    }
+    return true;
+  }
+  entries() {
+    return this.sessions.entries();
+  }
+  clear() {
+    const exp = Date.now() + MAX_SESSION_LIFETIME_MS;
+    for (const [id, sess] of this.sessions.entries()) {
+      this.revoked.set(id, Math.max(exp, sess.expiresAt));
+    }
+    this.sessions.clear();
+  }
+}
+
+const sessionStore: SessionStoreAdapter = new InMemorySessionStore();
 const pendingChallenges = new Map<string, PendingChallenge>();
+const totpReplayGuard = new Map<string, number>(); // key -> lastAcceptedStep
 
 function signTokenPayload(payloadB64: string): string {
-  return crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest('base64url');
+  return crypto.createHmac('sha256', getSessionSigningKey()).update(payloadB64).digest('base64url');
 }
 
 function issueSignedToken(kind: 'session' | 'challenge', id: string): string {
@@ -356,11 +485,17 @@ function issueSignedToken(kind: 'session' | 'challenge', id: string): string {
 }
 
 function parseAndVerifySignedToken(token: string, expectedKind: 'session' | 'challenge'): string | null {
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sig] = parts;
   if (!payloadB64 || !sig) return null;
-  const expectedSig = signTokenPayload(payloadB64);
+  let expectedSig: string;
+  try {
+    expectedSig = signTokenPayload(payloadB64);
+  } catch {
+    return null;
+  }
   const sigBuf = Buffer.from(sig, 'utf8');
   const expBuf = Buffer.from(expectedSig, 'utf8');
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
@@ -379,14 +514,18 @@ function parseAndVerifySignedToken(token: string, expectedKind: 'session' | 'cha
 }
 
 export function isAdminAuthConfigured(): boolean {
-  if (process.env.ADMIN_PASSWORD?.trim()) return true;
-  if (process.env.ADMIN_PASSWORD_HASH?.trim()?.startsWith('scrypt:')) return true;
+  if (getEnvPasswordSource() !== null) return true;
   return readCredentials() !== null;
 }
 
 export function getEnvPasswordSource(): 'ADMIN_PASSWORD' | 'ADMIN_PASSWORD_HASH' | null {
-  if (process.env.ADMIN_PASSWORD?.trim()) return 'ADMIN_PASSWORD';
-  if (process.env.ADMIN_PASSWORD_HASH?.trim()?.startsWith('scrypt:')) return 'ADMIN_PASSWORD_HASH';
+  // Strictly disable plaintext ADMIN_PASSWORD in production mode
+  if (process.env.NODE_ENV !== 'production' && process.env.ADMIN_PASSWORD?.trim()) {
+    return 'ADMIN_PASSWORD';
+  }
+  if (SCRYPT_HASH_REGEX.test(process.env.ADMIN_PASSWORD_HASH?.trim() || '')) {
+    return 'ADMIN_PASSWORD_HASH';
+  }
   return null;
 }
 
@@ -440,9 +579,8 @@ export function exportAdminVaultPayload(): AdminVaultPayload | null {
   if (typeof creds.twoFactorSecretEnc === 'string' && creds.twoFactorSecretEnc.length <= 1024) {
     payload.twoFactorSecretEnc = creds.twoFactorSecretEnc;
   }
-  if (keyMode === 'vault' && payload.twoFactorEnabled && payload.twoFactorSecretEnc) {
-    payload.vaultKeyHex = getMasterKey().toString('hex');
-  }
+  // Never export raw vaultKeyHex alongside twoFactorSecretEnc (key separation / defense-in-depth).
+  // Keys stay exclusively in Secret Manager / ADMIN_SESSION_SECRET or local 0o600 .security/master.key.
   return payload;
 }
 
@@ -574,15 +712,18 @@ function verifyConfiguredAdminPassword(candidate: string): boolean {
   const trimmed = candidate.trim();
   if (!trimmed) return false;
 
-  const envPlain = process.env.ADMIN_PASSWORD?.trim();
-  if (envPlain) {
-    const a = crypto.createHash('sha256').update(trimmed).digest();
-    const b = crypto.createHash('sha256').update(envPlain).digest();
-    return crypto.timingSafeEqual(a, b);
+  // Never accept plaintext ADMIN_PASSWORD in production
+  if (process.env.NODE_ENV !== 'production') {
+    const envPlain = process.env.ADMIN_PASSWORD?.trim();
+    if (envPlain) {
+      const a = crypto.createHash('sha256').update(trimmed).digest();
+      const b = crypto.createHash('sha256').update(envPlain).digest();
+      return crypto.timingSafeEqual(a, b);
+    }
   }
 
   const envHash = process.env.ADMIN_PASSWORD_HASH?.trim();
-  if (envHash && envHash.startsWith('scrypt:')) {
+  if (envHash && SCRYPT_HASH_REGEX.test(envHash)) {
     return verifySecretScrypt(trimmed, envHash);
   }
 
@@ -695,7 +836,7 @@ export function createAdminSession(ip: string, userAgent: string | undefined, tw
     expiresAt: now + MAX_SESSION_LIFETIME_MS,
     twoFactorVerified,
   };
-  activeSessions.set(id, session);
+  sessionStore.setSession(id, session);
   return {
     token: issueSignedToken('session', id),
     session,
@@ -765,14 +906,15 @@ export function loginAdminStep1(params: {
   }
 
   clearFailedAttempts(ip);
-  const { token } = createAdminSession(ip, userAgent, true);
+  // Honestly mark twoFactorVerified=false when 2FA is not yet enabled (never falsely claim 2FA verified).
+  const { token } = createAdminSession(ip, userAgent, false);
   appendSecurityLog({
     category: 'auth',
     action: 'admin_login_success',
     actor: 'admin',
     ip,
-    severity: 'info',
-    details: 'تم تسجيل دخول المدير بنجاح (بدون تفعيل 2FA بعد).',
+    severity: 'warning',
+    details: 'تم تسجيل دخول المدير بنجاح (يوصى بتفعيل المصادقة الثنائية 2FA فوراً لحماية العمليات الحساسة).',
   });
 
   return {
@@ -793,6 +935,15 @@ export function verifyAdminTwoFactorStep(params: {
   | { ok: true; sessionToken: string; usedRecoveryCode: boolean; remainingRecoveryCodes: number; idleTimeoutSec: number }
   | { ok: false; status: number; code: string; error: string } {
   const { challengeToken, code, ip, userAgent } = params;
+  const lock = checkLoginLockout(ip);
+  if (lock.locked) {
+    return {
+      ok: false,
+      status: 423,
+      code: 'ACCOUNT_LOCKED',
+      error: `تم قفل محاولات التحقق مؤقتاً. حاول مجدداً بعد ${Math.ceil(lock.retryAfterSec / 60)} دقيقة.`,
+    };
+  }
   const challengeId = parseAndVerifySignedToken(challengeToken, 'challenge');
   if (!challengeId) {
     return { ok: false, status: 401, code: 'INVALID_CHALLENGE', error: 'انتهت صلاحية جلسة التحقق. أعد إدخال كلمة المرور.' };
@@ -806,6 +957,16 @@ export function verifyAdminTwoFactorStep(params: {
   if (challenge.userAgentHash !== hashUserAgent(userAgent)) {
     pendingChallenges.delete(challengeId);
     return { ok: false, status: 401, code: 'SESSION_MISMATCH', error: 'تغيّر المتصفح أثناء التحقق. يرجى إعادة تسجيل الدخول.' };
+  }
+  if (challenge.ip && maskIp(challenge.ip) !== maskIp(ip)) {
+    appendSecurityLog({
+      category: 'auth',
+      action: '2fa_ip_subnet_changed',
+      actor: 'admin',
+      ip,
+      severity: 'info',
+      details: 'تغيّر عنوان IP أثناء خطوة التحقق الثنائي (تم السماح مع تطابق بصمة المتصفح وقفل المحاولات).',
+    });
   }
 
   const creds = readCredentials();
@@ -821,9 +982,17 @@ export function verifyAdminTwoFactorStep(params: {
   const cleanCode = code.trim().toUpperCase();
   let verified = false;
   let usedRecoveryCode = false;
+  const lastStep = Math.max(creds.lastUsedTotpStep ?? -1, totpReplayGuard.get('admin_totp') ?? -1);
 
   if (/^\d{6}$/.test(cleanCode)) {
-    verified = verifyTotpCode(secret, cleanCode, now, 1);
+    const check = verifyTotpCodeWithStep(secret, cleanCode, now, 1, lastStep >= 0 ? lastStep : undefined);
+    if (check.valid && typeof check.step === 'number') {
+      verified = true;
+      creds.lastUsedTotpStep = check.step;
+      totpReplayGuard.set('admin_totp', check.step);
+      creds.updatedAt = new Date().toISOString();
+      writeCredentials(creds);
+    }
   } else if (cleanCode.length >= 8) {
     const matchIdx = creds.recoveryCodeHashes.findIndex((h) => verifySecretScrypt(cleanCode, h));
     if (matchIdx !== -1) {
@@ -897,21 +1066,29 @@ export function verifySessionBearerToken(authHeader: string | undefined, userAge
   if (!sessionId) {
     return { valid: false, reason: 'invalid_signature' };
   }
-  const session = activeSessions.get(sessionId);
+  const now = Date.now();
+  if (sessionStore.isRevoked(sessionId, now)) {
+    return { valid: false, reason: 'revoked_or_unknown' };
+  }
+  const session = sessionStore.getSession(sessionId);
   if (!session) {
     return { valid: false, reason: 'revoked_or_unknown' };
   }
-  const now = Date.now();
   if (now > session.expiresAt) {
-    activeSessions.delete(sessionId);
+    sessionStore.revokeSession(sessionId, now + 60_000);
     return { valid: false, reason: 'session_expired' };
   }
   if (now - session.lastActivityAt > IDLE_TIMEOUT_MS) {
-    activeSessions.delete(sessionId);
+    sessionStore.revokeSession(sessionId, now + 60_000);
     return { valid: false, reason: 'idle_timeout' };
   }
   if (session.userAgentHash !== hashUserAgent(userAgent)) {
     return { valid: false, reason: 'client_mismatch' };
+  }
+  // If 2FA is currently enabled on the account, strictly reject any session that did not pass 2FA
+  const creds = readCredentials();
+  if (creds?.twoFactorEnabled && !session.twoFactorVerified) {
+    return { valid: false, reason: 'two_factor_required' };
   }
   session.lastActivityAt = now;
   return { valid: true, session };
@@ -920,7 +1097,10 @@ export function verifySessionBearerToken(authHeader: string | undefined, userAge
 export function revokeSessionByToken(authHeader: string | undefined, ip: string): void {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return;
   const sessionId = parseAndVerifySignedToken(authHeader.slice(7).trim(), 'session');
-  if (sessionId && activeSessions.delete(sessionId)) {
+  if (!sessionId) return;
+  const existing = sessionStore.getSession(sessionId);
+  if (existing) {
+    sessionStore.revokeSession(sessionId, Math.max(Date.now() + MAX_SESSION_LIFETIME_MS, existing.expiresAt));
     appendSecurityLog({
       category: 'auth',
       action: 'admin_logout',
@@ -933,7 +1113,7 @@ export function revokeSessionByToken(authHeader: string | undefined, ip: string)
 }
 
 export function revokeAllSessions(): void {
-  activeSessions.clear();
+  sessionStore.clear();
   pendingChallenges.clear();
 }
 
@@ -964,11 +1144,15 @@ export async function beginTwoFactorSetup(ip: string): Promise<{
   return { ok: true, qrDataUrl, manualKey: secret };
 }
 
-export function confirmTwoFactorSetup(code: string, ip: string): {
+export function confirmTwoFactorSetup(code: string, ip: string, currentSessionId?: string): {
   ok: boolean;
   recoveryCodes?: string[];
   error?: string;
 } {
+  const lock = checkLoginLockout(ip);
+  if (lock.locked) {
+    return { ok: false, error: 'تم قفل المحاولات مؤقتاً بسبب تكرار الأخطاء.' };
+  }
   const creds = readCredentials();
   if (!creds || !creds.pendingTwoFactorSecretEnc) {
     return { ok: false, error: 'لم تبدأ عملية تهيئة المصادقة الثنائية بعد.' };
@@ -977,16 +1161,29 @@ export function confirmTwoFactorSetup(code: string, ip: string): {
   if (!secret) {
     return { ok: false, error: 'تعذر قراءة سر التحقق المؤقت.' };
   }
-  if (!verifyTotpCode(secret, code.trim(), Date.now(), 1)) {
+  const check = verifyTotpCodeWithStep(secret, code.trim(), Date.now(), 1);
+  if (!check.valid || typeof check.step !== 'number') {
+    recordFailedLoginAttempt(ip, 'رمز تأكيد تفعيل 2FA غير صحيح');
     return { ok: false, error: 'الرمز المكوّن من 6 أرقام غير صحيح. تأكد من توقيت الهاتف وأعد المحاولة.' };
   }
   const recoveryCodes = generateRecoveryCodes(8);
   creds.twoFactorEnabled = true;
   creds.twoFactorSecretEnc = creds.pendingTwoFactorSecretEnc;
+  creds.lastUsedTotpStep = check.step;
+  totpReplayGuard.set('admin_totp', check.step);
   delete creds.pendingTwoFactorSecretEnc;
   creds.recoveryCodeHashes = recoveryCodes.map((rc) => hashSecretScrypt(rc));
   creds.updatedAt = new Date().toISOString();
   writeCredentials(creds);
+
+  // Mark current session verified and revoke any other stale unverified sessions
+  for (const [sid, sess] of sessionStore.entries()) {
+    if (currentSessionId && sid === currentSessionId) {
+      sess.twoFactorVerified = true;
+    } else {
+      sessionStore.revokeSession(sid, sess.expiresAt);
+    }
+  }
 
   appendSecurityLog({
     category: 'auth',
@@ -994,7 +1191,7 @@ export function confirmTwoFactorSetup(code: string, ip: string): {
     actor: 'admin',
     ip,
     severity: 'info',
-    details: 'تم تفعيل المصادقة الثنائية 2FA وتوليد 8 رموز استرداد مشفرة.',
+    details: 'تم تفعيل المصادقة الثنائية 2FA وتوليد 8 رموز استرداد مشفرة وإبطال الجلسات الأخرى.',
   });
   pushSecurityAlert({
     severity: 'warning',
@@ -1008,7 +1205,12 @@ export function confirmTwoFactorSetup(code: string, ip: string): {
 }
 
 export function disableTwoFactor(password: string, code: string, ip: string): { ok: boolean; error?: string } {
+  const lock = checkLoginLockout(ip);
+  if (lock.locked) {
+    return { ok: false, error: 'تم قفل المحاولات مؤقتاً بسبب تكرار الأخطاء.' };
+  }
   if (!verifyConfiguredAdminPassword(password)) {
+    recordFailedLoginAttempt(ip, 'محاولة إيقاف 2FA بكلمة مرور خاطئة');
     return { ok: false, error: 'كلمة المرور الحالية غير صحيحة.' };
   }
   const creds = readCredentials();
@@ -1016,15 +1218,23 @@ export function disableTwoFactor(password: string, code: string, ip: string): { 
     return { ok: false, error: 'المصادقة الثنائية غير مفعّلة حالياً.' };
   }
   const secret = decryptAtRest(creds.twoFactorSecretEnc);
-  if (!secret || !verifyTotpCode(secret, code.trim(), Date.now(), 1)) {
-    return { ok: false, error: 'رمز التحقق الثنائي غير صحيح.' };
+  const lastStep = Math.max(creds.lastUsedTotpStep ?? -1, totpReplayGuard.get('admin_totp') ?? -1);
+  const check = secret
+    ? verifyTotpCodeWithStep(secret, code.trim(), Date.now(), 1, lastStep >= 0 ? lastStep : undefined)
+    : { valid: false };
+  if (!check.valid || typeof check.step !== 'number') {
+    recordFailedLoginAttempt(ip, 'محاولة إيقاف 2FA برمز تحقق خاطئ أو مكرر');
+    return { ok: false, error: 'رمز التحقق الثنائي غير صحيح أو مستخدم مسبقاً.' };
   }
   creds.twoFactorEnabled = false;
+  creds.lastUsedTotpStep = check.step;
+  totpReplayGuard.set('admin_totp', check.step);
   delete creds.twoFactorSecretEnc;
   delete creds.pendingTwoFactorSecretEnc;
   creds.recoveryCodeHashes = [];
   creds.updatedAt = new Date().toISOString();
   writeCredentials(creds);
+  revokeAllSessions();
 
   appendSecurityLog({
     category: 'auth',
@@ -1032,14 +1242,14 @@ export function disableTwoFactor(password: string, code: string, ip: string): { 
     actor: 'admin',
     ip,
     severity: 'warning',
-    details: 'تم إيقاف المصادقة الثنائية 2FA من لوحة الإدارة.',
+    details: 'تم إيقاف المصادقة الثنائية 2FA وإبطال جميع الجلسات النشطة.',
   });
   pushSecurityAlert({
     severity: 'critical',
     category: '2fa_changed',
     ip,
     title: 'تم إيقاف المصادقة الثنائية 2FA',
-    message: 'تم تعطيل المصادقة الثنائية لحساب الإدارة. تأكد من أن هذا الإجراء تم بواسطتك.',
+    message: 'تم تعطيل المصادقة الثنائية لحساب الإدارة وإغلاق الجلسات السابقة. تأكد من أن هذا الإجراء تم بواسطتك.',
   });
   return { ok: true };
 }
@@ -1049,9 +1259,14 @@ export function changeAdminPassword(params: {
   newPassword: string;
   totpCode?: string;
   currentSessionId: string;
+  userAgent?: string;
   ip: string;
-}): { ok: boolean; error?: string } {
-  const { currentPassword, newPassword, totpCode, currentSessionId, ip } = params;
+}): { ok: boolean; sessionToken?: string; error?: string } {
+  const { currentPassword, newPassword, totpCode, currentSessionId, userAgent, ip } = params;
+  const lock = checkLoginLockout(ip);
+  if (lock.locked) {
+    return { ok: false, error: 'تم قفل المحاولات مؤقتاً بسبب تكرار الأخطاء.' };
+  }
   const envSource = getEnvPasswordSource();
   if (envSource) {
     return {
@@ -1060,6 +1275,7 @@ export function changeAdminPassword(params: {
     };
   }
   if (!verifyConfiguredAdminPassword(currentPassword)) {
+    recordFailedLoginAttempt(ip, 'محاولة تغيير كلمة المرور بكلمة مرور حالية خاطئة');
     return { ok: false, error: 'كلمة المرور الحالية غير صحيحة.' };
   }
   const creds = readCredentials();
@@ -1068,9 +1284,17 @@ export function changeAdminPassword(params: {
   }
   if (creds.twoFactorEnabled && creds.twoFactorSecretEnc) {
     const secret = decryptAtRest(creds.twoFactorSecretEnc);
-    if (!secret || !totpCode || !verifyTotpCode(secret, totpCode.trim(), Date.now(), 1)) {
+    const lastStep = Math.max(creds.lastUsedTotpStep ?? -1, totpReplayGuard.get('admin_totp') ?? -1);
+    const check =
+      secret && totpCode
+        ? verifyTotpCodeWithStep(secret, totpCode.trim(), Date.now(), 1, lastStep >= 0 ? lastStep : undefined)
+        : { valid: false };
+    if (!check.valid || typeof check.step !== 'number') {
+      recordFailedLoginAttempt(ip, 'محاولة تغيير كلمة المرور برمز 2FA خاطئ أو مكرر');
       return { ok: false, error: 'يرجى إدخال رمز المصادقة الثنائية 2FA الصحيح لتأكيد تغيير كلمة المرور.' };
     }
+    creds.lastUsedTotpStep = check.step;
+    totpReplayGuard.set('admin_totp', check.step);
   }
   const strength = validateStrongPassword(newPassword);
   if (!strength.valid) {
@@ -1081,10 +1305,11 @@ export function changeAdminPassword(params: {
   creds.updatedAt = new Date().toISOString();
   writeCredentials(creds);
 
-  // Invalidate all other active admin sessions
-  for (const [sid] of activeSessions.entries()) {
-    if (sid !== currentSessionId) activeSessions.delete(sid);
-  }
+  // Revoke ALL prior sessions (including old currentSessionId) and issue a fresh rotated session token
+  const prevSess = sessionStore.getSession(currentSessionId);
+  const was2faVerified = Boolean(prevSess?.twoFactorVerified);
+  revokeAllSessions();
+  const { token: rotatedToken } = createAdminSession(ip, userAgent, was2faVerified);
 
   appendSecurityLog({
     category: 'auth',
@@ -1092,17 +1317,17 @@ export function changeAdminPassword(params: {
     actor: 'admin',
     ip,
     severity: 'warning',
-    details: 'تم تغيير كلمة مرور المدير وإبطال الجلسات الأخرى.',
+    details: 'تم تغيير كلمة مرور المدير وإبطال جميع الجلسات القديمة وتدوير رمز الجلسة.',
   });
   pushSecurityAlert({
     severity: 'critical',
     category: 'password_changed',
     ip,
     title: 'تم تغيير كلمة مرور المدير',
-    message: 'تم تحديث كلمة مرور الإدارة بنجاح وإغلاق أي جلسات مفتوحة على الأجهزة الأخرى.',
+    message: 'تم تحديث كلمة مرور الإدارة بنجاح وإغلاق جميع الجلسات السابقة.',
   });
 
-  return { ok: true };
+  return { ok: true, sessionToken: rotatedToken };
 }
 
 export function recoverAdminWithRecoveryCode(params: {
@@ -1266,9 +1491,9 @@ export function getSecurityOverview(): {
   const envSource = getEnvPasswordSource();
   const now = Date.now();
   let activeCount = 0;
-  for (const [id, sess] of activeSessions.entries()) {
+  for (const [id, sess] of sessionStore.entries()) {
     if (now > sess.expiresAt || now - sess.lastActivityAt > IDLE_TIMEOUT_MS) {
-      activeSessions.delete(id);
+      sessionStore.deleteSession(id);
     } else {
       activeCount += 1;
     }
@@ -1328,6 +1553,29 @@ function verifyBackupChecksum(fullData: Record<string, unknown>): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+const SECRET_BACKUP_KEYS = new Set([
+  'password',
+  'passwordHash',
+  'twoFactorSecretEnc',
+  'pendingTwoFactorSecretEnc',
+  'recoveryCodeHashes',
+  'vaultKeyHex',
+  'sessionToken',
+  'apiKey',
+  'secret',
+]);
+
+function stripSecretsForBackup(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => stripSecretsForBackup(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SECRET_BACKUP_KEYS.has(k)) continue;
+    out[k] = stripSecretsForBackup(v, depth + 1);
+  }
+  return out;
+}
+
 export function saveBackupSnapshot(params: {
   trigger: 'auto' | 'manual' | 'pre-restore';
   categories: unknown[];
@@ -1339,20 +1587,23 @@ export function saveBackupSnapshot(params: {
 }): BackupSummary {
   ensureSecurityDirectories();
   const id = `bkp_${new Date().toISOString().replace(/[:.]/g, '-')}_${crypto.randomBytes(3).toString('hex')}`;
+  const cleanAnalytics = params.analytics
+    ? (stripSecretsForBackup(params.analytics) as BackupAnalyticsSnapshot)
+    : undefined;
   const hasAnalytics = Boolean(
-    params.analytics &&
-      Object.values(params.analytics).some((arr) => Array.isArray(arr) && arr.length > 0)
+    cleanAnalytics &&
+      Object.values(cleanAnalytics).some((arr) => Array.isArray(arr) && arr.length > 0)
   );
   const payload: Record<string, unknown> = {
     version: hasAnalytics ? 3 : 2,
     id,
     createdAt: new Date().toISOString(),
     trigger: params.trigger,
-    categories: params.categories,
-    products: params.products,
-    flyers: params.flyers,
-    settings: params.settings,
-    ...(hasAnalytics ? { analytics: params.analytics } : {}),
+    categories: stripSecretsForBackup(params.categories),
+    products: stripSecretsForBackup(params.products),
+    flyers: stripSecretsForBackup(params.flyers),
+    settings: stripSecretsForBackup(params.settings),
+    ...(hasAnalytics ? { analytics: cleanAnalytics } : {}),
   };
   const sha256 = computeBackupSha256(payload);
   const fullJson = JSON.stringify({ ...payload, sha256 }, null, 2);

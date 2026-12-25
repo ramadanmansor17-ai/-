@@ -236,16 +236,20 @@ export function disableTwoFactorAPI(password: string, code: string): Promise<{ o
   });
 }
 
-export function changeAdminPasswordAPI(params: {
+export async function changeAdminPasswordAPI(params: {
   currentPassword: string;
   newPassword: string;
   totpCode?: string;
-}): Promise<{ ok: true }> {
-  return apiJson('/api/admin/auth/change-password', {
+}): Promise<{ ok: true; sessionToken?: string }> {
+  const res = await apiJson<{ ok: true; sessionToken?: string }>('/api/admin/auth/change-password', {
     method: 'POST',
     requireAuth: true,
     body: JSON.stringify(params),
   });
+  if (res.sessionToken) {
+    setAdminBearerToken(res.sessionToken);
+  }
+  return res;
 }
 
 export function recoverWithRecoveryCodeAPI(

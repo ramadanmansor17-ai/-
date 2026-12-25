@@ -12,7 +12,11 @@ service cloud.firestore {
     }
 
     function isValidDateKey(dateKey) {
-      return dateKey is string && dateKey.size() == 10 && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+      return dateKey is string &&
+        dateKey.size() == 10 &&
+        dateKey.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$') &&
+        !dateKey.matches('^20[2-9][0-9]-02-3[01]$') &&
+        !dateKey.matches('^20[2-9][0-9]-(04|06|09|11)-31$');
     }
 
     function incoming() {
@@ -61,11 +65,24 @@ service cloud.firestore {
       return !(key in data) || data[key] is bool;
     }
 
+    function isValidListStringAt(list, idx, maxLen) {
+      return idx >= list.size() || (list[idx] is string && list[idx].size() >= 1 && list[idx].size() <= maxLen);
+    }
+
     function isOptionalStringList(data, key, maxSize) {
       return !(key in data) || (
         data[key] is list &&
         data[key].size() <= maxSize &&
-        (data[key].size() == 0 || (data[key][0] is string && data[key][0].size() >= 1 && data[key][0].size() <= 100))
+        isValidListStringAt(data[key], 0, 100) &&
+        isValidListStringAt(data[key], 1, 100) &&
+        isValidListStringAt(data[key], 2, 100) &&
+        isValidListStringAt(data[key], 3, 100) &&
+        isValidListStringAt(data[key], 4, 100) &&
+        isValidListStringAt(data[key], 5, 100) &&
+        isValidListStringAt(data[key], 6, 100) &&
+        isValidListStringAt(data[key], 7, 100) &&
+        isValidListStringAt(data[key], 8, 100) &&
+        isValidListStringAt(data[key], 9, 100)
       );
     }
 
@@ -398,7 +415,8 @@ service cloud.firestore {
         incoming().keys().hasAll(['id', 'imageUrl', 'title', 'subtitle', 'sortOrder', 'updatedAt']) &&
         incoming().keys().hasOnly(['id', 'imageUrl', 'title', 'subtitle', 'categoryId', 'sortOrder', 'updatedAt']) &&
         isValidFlyer(incoming(), flyerId) &&
-        isAdmin();
+        isAdmin() &&
+        (!('categoryId' in incoming()) || existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId)));
 
       allow update: if isVerifiedUser() &&
         isValidId(flyerId) &&
@@ -407,7 +425,8 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'imageUrl', 'title', 'subtitle', 'categoryId', 'sortOrder', 'updatedAt'
         ]) &&
-        isAdmin();
+        isAdmin() &&
+        (!('categoryId' in incoming()) || existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId)));
 
       allow delete: if isVerifiedUser() && isValidId(flyerId) && isAdmin();
     }
@@ -422,10 +441,10 @@ service cloud.firestore {
         incoming().keys().hasAll(['email', 'role', 'createdAt']) &&
         incoming().keys().hasOnly(['email', 'role', 'createdAt']) &&
         isValidAdminMember(incoming()) &&
-        isAdmin();
+        isOwnerAdmin();
 
       allow update: if false;
-      allow delete: if isVerifiedUser() && isValidId(uid) && isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(uid) && isOwnerAdmin();
     }
 
     // ==================== /dailyVisits/{dateKey} ====================
@@ -445,13 +464,14 @@ service cloud.firestore {
         incoming().updatedAt is timestamp &&
         incoming().updatedAt == request.time;
 
-      // Visitors can only increment count by exactly +1.
+      // Visitors can only increment count by exactly +1 up to the safe upper cap.
       allow update: if isValidDateKey(dateKey) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt']) &&
         incoming().date == existing().date &&
         incoming().count is int &&
         existing().count is int &&
         incoming().count == existing().count + 1 &&
+        incoming().count <= 100000000 &&
         incoming().updatedAt is timestamp &&
         incoming().updatedAt == request.time;
 
@@ -490,6 +510,10 @@ service cloud.firestore {
       allow update: if isValidDateKey(dateKey) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
         incoming().date == existing().date &&
+        isValidChannelCounter(incoming().textCount) &&
+        isValidChannelCounter(incoming().voiceCount) &&
+        isValidChannelCounter(incoming().imageCount) &&
+        isValidChannelCounter(incoming().assistantCount) &&
         isValidSearchStatsIncrement(existing().textCount, incoming().textCount) &&
         isValidSearchStatsIncrement(existing().voiceCount, incoming().voiceCount) &&
         isValidSearchStatsIncrement(existing().imageCount, incoming().imageCount) &&
@@ -543,6 +567,7 @@ service cloud.firestore {
       allow list: if isAdmin();
 
       allow create: if isValidId(productId) &&
+        exists(/databases/$(database)/documents/products/$(productId)) &&
         incoming().keys().hasAll(['productId', 'name', 'count', 'updatedAt']) &&
         incoming().keys().hasOnly(['productId', 'name', 'count', 'updatedAt']) &&
         incoming().productId == productId &&
@@ -552,10 +577,12 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(productId) &&
+        exists(/databases/$(database)/documents/products/$(productId)) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'count', 'updatedAt']) &&
         incoming().productId == existing().productId &&
         incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 200 &&
         incoming().count is int && existing().count is int && incoming().count == existing().count + 1 &&
+        incoming().count <= 100000000 &&
         incoming().updatedAt is timestamp &&
         incoming().updatedAt == request.time;
 
@@ -593,10 +620,29 @@ service cloud.firestore {
       return isVerifiedUser() && isOwnerEmail();
     }
 
+    function isValidRecoveryHashAt(list, idx) {
+      return idx >= list.size() || (
+        list[idx] is string &&
+        list[idx].size() <= 300 &&
+        list[idx].matches('^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$')
+      );
+    }
+
     function isValidRecoveryHashList(list) {
       return list is list &&
         list.size() <= 12 &&
-        (list.size() == 0 || (list[0] is string && list[0].size() <= 300 && list[0].matches('^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$')));
+        isValidRecoveryHashAt(list, 0) &&
+        isValidRecoveryHashAt(list, 1) &&
+        isValidRecoveryHashAt(list, 2) &&
+        isValidRecoveryHashAt(list, 3) &&
+        isValidRecoveryHashAt(list, 4) &&
+        isValidRecoveryHashAt(list, 5) &&
+        isValidRecoveryHashAt(list, 6) &&
+        isValidRecoveryHashAt(list, 7) &&
+        isValidRecoveryHashAt(list, 8) &&
+        isValidRecoveryHashAt(list, 9) &&
+        isValidRecoveryHashAt(list, 10) &&
+        isValidRecoveryHashAt(list, 11);
     }
 
     function isValidAdminVaultConfig(data) {
@@ -606,10 +652,15 @@ service cloud.firestore {
         data.passwordHash.size() <= 300 &&
         data.passwordHash.matches('^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$') &&
         data.twoFactorEnabled is bool &&
-        (!('twoFactorSecretEnc' in data) || (data.twoFactorSecretEnc is string && data.twoFactorSecretEnc.size() <= 1024)) &&
+        (!('twoFactorSecretEnc' in data) || (
+          data.twoFactorSecretEnc is string &&
+          data.twoFactorSecretEnc.size() <= 1024 &&
+          data.twoFactorSecretEnc.matches('^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$')
+        )) &&
         isValidRecoveryHashList(data.recoveryCodeHashes) &&
         data.keyMode in ['env', 'vault'] &&
         (!('vaultKeyHex' in data) || (data.vaultKeyHex is string && data.vaultKeyHex.matches('^[0-9a-fA-F]{64}$'))) &&
+        !(('vaultKeyHex' in data) && ('twoFactorSecretEnc' in data)) &&
         data.updatedAtIso is string && data.updatedAtIso.size() >= 10 && data.updatedAtIso.size() <= 64 &&
         data.updatedAt is timestamp &&
         data.updatedAt == request.time;

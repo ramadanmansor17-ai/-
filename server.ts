@@ -16,6 +16,7 @@ import {
   exportAdminVaultPayload,
   getAdminAuthStatus,
   getSecurityOverview,
+  isAdminSessionSecretReady,
   listBackupSummaries,
   loginAdminStep1,
   pushSecurityAlert,
@@ -24,6 +25,7 @@ import {
   recoverAdminWithRecoveryCode,
   restoreAdminVaultFromOwner,
   revokeSessionByToken,
+  validateProductionSecurityConfig,
   verifyAdminTwoFactorStep,
   verifyFirebaseOwnerIdToken,
   verifySessionBearerToken,
@@ -208,8 +210,20 @@ export function createApp() {
   const authLimiter = createRateLimiter({
     name: 'admin_auth',
     windowMs: 60_000,
-    max: 12,
+    max: 10,
     message: 'تم إرسال محاولات دخول كثيرة خلال دقيقة. انتظر قليلاً ثم حاول مجدداً.',
+  });
+  const twoFactorLimiter = createRateLimiter({
+    name: 'admin_2fa',
+    windowMs: 60_000,
+    max: 8,
+    message: 'تم إرسال محاولات تحقق ثنائي كثيرة خلال دقيقة. انتظر قليلاً ثم حاول مجدداً.',
+  });
+  const recoveryLimiter = createRateLimiter({
+    name: 'admin_recovery',
+    windowMs: 60_000,
+    max: 5,
+    message: 'تم تجاوز حد محاولات الاستعادة/التهيئة المسموح به خلال دقيقة.',
   });
   const cartLimiter = createRateLimiter({
     name: 'cart_validate',
@@ -232,10 +246,25 @@ export function createApp() {
   // ==================== ADMIN AUTHENTICATION & 2FA ====================
 
   app.get('/api/admin/auth/status', (_req: Request, res: Response) => {
-    res.json(getAdminAuthStatus());
+    res.json({
+      ...getAdminAuthStatus(),
+      adminConfigReady: isAdminSessionSecretReady(),
+    });
   });
 
-  app.post('/api/admin/auth/bootstrap', authLimiter, async (req: Request, res: Response) => {
+  const requireAdminSecretReady = (_req: Request, res: Response, next: NextFunction): void => {
+    if (!isAdminSessionSecretReady()) {
+      res.status(503).json({
+        error:
+          'إعدادات أمان لوحة الإدارة غير مكتملة على الخادم. يرجى ضبط متغير البيئة ADMIN_SESSION_SECRET (بطول 32 حرفاً عشوائياً على الأقل) ثم إعادة النشر.',
+        code: 'ADMIN_CONFIG_REQUIRED',
+      });
+      return;
+    }
+    next();
+  };
+
+  app.post('/api/admin/auth/bootstrap', requireAdminSecretReady, recoveryLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = req.body as Record<string, unknown> | undefined;
     const password = typeof body?.password === 'string' ? body.password : '';
@@ -289,7 +318,7 @@ export function createApp() {
     res.json({ ok: true, vault });
   });
 
-  app.post('/api/admin/auth/vault/restore', authLimiter, async (req: Request, res: Response) => {
+  app.post('/api/admin/auth/vault/restore', requireAdminSecretReady, recoveryLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = req.body as Record<string, unknown> | undefined;
     const ownerIdToken = typeof body?.ownerIdToken === 'string' ? body.ownerIdToken.trim() : '';
@@ -322,7 +351,7 @@ export function createApp() {
     res.json(result);
   });
 
-  app.post('/api/admin/auth/login', authLimiter, (req: Request, res: Response) => {
+  app.post('/api/admin/auth/login', requireAdminSecretReady, authLimiter, (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = req.body as Record<string, unknown> | undefined;
     const password = typeof body?.password === 'string' ? body.password : '';
@@ -342,7 +371,7 @@ export function createApp() {
     res.json(result);
   });
 
-  app.post('/api/admin/auth/verify-2fa', authLimiter, (req: Request, res: Response) => {
+  app.post('/api/admin/auth/verify-2fa', requireAdminSecretReady, twoFactorLimiter, (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = req.body as Record<string, unknown> | undefined;
     const challengeToken = typeof body?.challengeToken === 'string' ? body.challengeToken : '';
@@ -361,11 +390,14 @@ export function createApp() {
   });
 
   app.get('/api/admin/auth/session', requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
+    const twoFactorEnabled = getAdminAuthStatus().twoFactorEnabled;
     res.json({
       authenticated: true,
       actor: req.adminSession?.actor,
       idleTimeoutMinutes: 15,
-      twoFactorEnabled: getAdminAuthStatus().twoFactorEnabled,
+      twoFactorEnabled,
+      twoFactorVerified: Boolean(req.adminSession?.twoFactorVerified),
+      requiresTwoFactorSetup: !twoFactorEnabled,
     });
   });
 
@@ -378,7 +410,7 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/auth/2fa/setup', requireAdminSession, async (req: AdminAuthedRequest, res: Response) => {
+  app.post('/api/admin/auth/2fa/setup', twoFactorLimiter, requireAdminSession, async (req: AdminAuthedRequest, res: Response) => {
     const result = await beginTwoFactorSetup(getClientIp(req));
     if (!result.ok) {
       res.status(400).json({ error: result.error });
@@ -391,10 +423,10 @@ export function createApp() {
     });
   });
 
-  app.post('/api/admin/auth/2fa/confirm', requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
+  app.post('/api/admin/auth/2fa/confirm', twoFactorLimiter, requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     const code = typeof body?.code === 'string' ? body.code : '';
-    const result = confirmTwoFactorSetup(code, getClientIp(req));
+    const result = confirmTwoFactorSetup(code, getClientIp(req), req.adminSession!.id);
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
@@ -402,7 +434,7 @@ export function createApp() {
     res.json({ ok: true, recoveryCodes: result.recoveryCodes });
   });
 
-  app.post('/api/admin/auth/2fa/disable', requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
+  app.post('/api/admin/auth/2fa/disable', twoFactorLimiter, requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     const password = typeof body?.password === 'string' ? body.password : '';
     const code = typeof body?.code === 'string' ? body.code : '';
@@ -414,7 +446,7 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/auth/change-password', requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
+  app.post('/api/admin/auth/change-password', authLimiter, requireAdminSession, (req: AdminAuthedRequest, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
     const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
@@ -424,16 +456,17 @@ export function createApp() {
       newPassword,
       totpCode,
       currentSessionId: req.adminSession!.id,
+      userAgent: req.headers['user-agent'],
       ip: getClientIp(req),
     });
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ ok: true });
+    res.json({ ok: true, sessionToken: result.sessionToken });
   });
 
-  app.post('/api/admin/auth/recover', authLimiter, async (req: Request, res: Response) => {
+  app.post('/api/admin/auth/recover', requireAdminSecretReady, recoveryLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = req.body as Record<string, unknown> | undefined;
     const method = typeof body?.method === 'string' ? body.method : '';
@@ -1098,8 +1131,16 @@ export function createApp() {
 // ==================== VITE / STATIC SERVING ====================
 
 async function startServer() {
+  if (IS_PROD) {
+    const cfg = validateProductionSecurityConfig();
+    if (!cfg.ok) {
+      // Do NOT crash the container so the public storefront and /api/health stay online on Cloud Run.
+      // Admin authentication remains strictly fail-closed (503) until ADMIN_SESSION_SECRET is configured.
+      console.warn('Production security configuration incomplete (admin login disabled until fixed):');
+      for (const msg of cfg.errors) console.warn(` - ${msg}`);
+    }
+  }
   const app = createApp();
-  startAutoBackupScheduler();
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -1128,8 +1169,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `Emran Mall server listening on http://localhost:${PORT} (AI: ${isGeminiKeyConfigured ? 'ready' : 'not-configured'})`
+      `Emran Mall server listening on http://localhost:${PORT} (AI: ${isGeminiKeyConfigured ? 'ready' : 'not-configured'}, AdminSecret: ${isAdminSessionSecretReady() ? 'ready' : 'missing-or-weak'})`
     );
+    startAutoBackupScheduler();
   });
 }
 

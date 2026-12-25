@@ -54,23 +54,39 @@ export function generateTotpCode(secretBase32: string, timestampMs = Date.now(),
   return String(binary % 1_000_000).padStart(6, '0');
 }
 
+export function verifyTotpCodeWithStep(
+  secretBase32: string,
+  candidateCode: string,
+  timestampMs = Date.now(),
+  windowSteps = 1,
+  lastAcceptedStep?: number
+): { valid: boolean; step?: number } {
+  const cleaned = candidateCode.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(cleaned)) return { valid: false };
+  const candidateBuf = Buffer.from(cleaned, 'utf8');
+  const baseCounter = Math.floor(timestampMs / 1000 / 30);
+  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
+    const step = baseCounter + offset;
+    const expected = generateTotpCode(secretBase32, timestampMs + offset * 30_000);
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (candidateBuf.length === expectedBuf.length && crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
+      // Prevent replaying the same or an older TOTP time-step window
+      if (typeof lastAcceptedStep === 'number' && step <= lastAcceptedStep) {
+        return { valid: false };
+      }
+      return { valid: true, step };
+    }
+  }
+  return { valid: false };
+}
+
 export function verifyTotpCode(
   secretBase32: string,
   candidateCode: string,
   timestampMs = Date.now(),
   windowSteps = 1
 ): boolean {
-  const cleaned = candidateCode.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(cleaned)) return false;
-  const candidateBuf = Buffer.from(cleaned, 'utf8');
-  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
-    const expected = generateTotpCode(secretBase32, timestampMs + offset * 30_000);
-    const expectedBuf = Buffer.from(expected, 'utf8');
-    if (candidateBuf.length === expectedBuf.length && crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
-      return true;
-    }
-  }
-  return false;
+  return verifyTotpCodeWithStep(secretBase32, candidateCode, timestampMs, windowSteps).valid;
 }
 
 export function buildTotpOtpAuthUri(secretBase32: string, accountLabel = 'Admin', issuer = 'Emran Mall'): string {

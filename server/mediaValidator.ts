@@ -1,5 +1,6 @@
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const BLOCKED_FILENAME_EXTENSIONS = /\.(exe|dll|bat|cmd|sh|bash|ps1|php|phtml|js|mjs|cjs|ts|html|htm|svg|jsp|asp|aspx|py|rb|pl|cgi|jar|msi|elf)$/i;
+const DANGEROUS_DOUBLE_EXTENSION = /\.(exe|dll|bat|cmd|sh|bash|ps1|php|phtml|js|mjs|cjs|ts|html|htm|svg|jsp|asp|aspx|py|rb|pl|cgi|jar|msi|elf)\.[a-z0-9]{1,8}$/i;
 
 const MAX_RAW_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB max decoded image upload
 const MAX_PRODUCT_DATA_URL_LENGTH = 300_000;
@@ -80,10 +81,10 @@ export function validateUploadedImagePayload(params: {
 
   if (typeof fileName === 'string' && fileName.trim()) {
     const cleanName = fileName.trim();
-    if (cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\')) {
+    if (cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\') || cleanName.includes('\0')) {
       return { valid: false, reason: 'اسم الملف غير صالح.' };
     }
-    if (BLOCKED_FILENAME_EXTENSIONS.test(cleanName)) {
+    if (BLOCKED_FILENAME_EXTENSIONS.test(cleanName) || DANGEROUS_DOUBLE_EXTENSION.test(cleanName)) {
       return { valid: false, reason: 'امتداد الملف مرفوض لأسباب أمنية.' };
     }
   }

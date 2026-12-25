@@ -348,59 +348,106 @@ export interface AssistantCatalogItem {
 }
 
 /**
- * Prevents price poisoning against the Smart Assistant endpoint:
- * Any item ID present in the server's authoritative catalog ALWAYS overrides client-submitted prices/discounts.
+ * Prevents catalog/price poisoning against the Smart Assistant endpoint:
+ * - Drops any item ID not present in the server's authoritative catalog (never trusts client-fabricated items).
+ * - Excludes inactive products or products inside hidden categories.
+ * - Uses ONLY authoritative server fields (name, price, oldPrice, unit, weight, brand, category, offers, branches).
+ * - Logs and raises a security alert on fabricated items or tampered attributes.
  */
 export function enforceAuthoritativeAssistantCatalog(
   rawItems: AssistantCatalogItem[],
   ip: string
-): { items: AssistantCatalogItem[]; tamperingDetected: boolean } {
+): {
+  items: AssistantCatalogItem[];
+  tamperingDetected: boolean;
+  droppedFakeCount: number;
+  overriddenCount: number;
+} {
   const byId = new Map(catalogState.products.map((p) => [p.id, p]));
   const catById = new Map(catalogState.categories.map((c) => [c.id, c.name]));
+  const hiddenCatIds = new Set(
+    catalogState.categories.filter((c) => Boolean(c.isHidden)).map((c) => c.id)
+  );
+
   let tamperingDetected = false;
+  let droppedFakeCount = 0;
+  let overriddenCount = 0;
+  const seenIds = new Set<string>();
+  const verified: AssistantCatalogItem[] = [];
 
-  const verified = rawItems.map((item) => {
+  for (const item of rawItems) {
     const authProd = byId.get(item.id);
-    if (!authProd) return item;
-
-    if (Math.abs((item.price ?? 0) - authProd.price) > 0.01) {
+    if (!authProd) {
+      // Strictly reject and drop any product not found in the authoritative server catalog
       tamperingDetected = true;
+      droppedFakeCount += 1;
+      continue;
     }
 
-    return {
+    if (!authProd.isActive || hiddenCatIds.has(authProd.categoryId)) {
+      continue;
+    }
+
+    if (seenIds.has(authProd.id)) {
+      continue;
+    }
+    seenIds.add(authProd.id);
+
+    const serverCategory = catById.get(authProd.categoryId) || 'متنوع';
+    const priceChanged = Math.abs((item.price ?? 0) - authProd.price) > 0.01;
+    const oldPriceChanged =
+      item.oldPrice !== undefined &&
+      Math.abs(item.oldPrice - (authProd.oldPrice ?? 0)) > 0.01;
+    const nameChanged = Boolean(item.name && item.name.trim() !== authProd.name.trim());
+    const specialChanged =
+      item.isSpecialOffer !== undefined && Boolean(item.isSpecialOffer) !== Boolean(authProd.isSpecialOffer);
+    const branchesChanged =
+      Array.isArray(item.availableBranches) &&
+      JSON.stringify([...item.availableBranches].sort()) !==
+        JSON.stringify([...(authProd.availableBranches ?? [])].sort());
+    const categoryChanged =
+      Boolean(item.category && item.category.trim() !== serverCategory.trim());
+
+    if (priceChanged || oldPriceChanged || nameChanged || specialChanged || branchesChanged || categoryChanged) {
+      tamperingDetected = true;
+      overriddenCount += 1;
+    }
+
+    // Use exclusively authoritative server attributes (never fall back to client values)
+    verified.push({
       id: authProd.id,
       name: authProd.name,
       price: authProd.price,
       oldPrice: authProd.oldPrice,
-      unit: authProd.unit ?? item.unit,
-      weight: authProd.weight ?? item.weight,
-      brand: authProd.brand ?? item.brand,
-      category: catById.get(authProd.categoryId) || item.category,
+      unit: authProd.unit,
+      weight: authProd.weight,
+      brand: authProd.brand,
+      category: serverCategory,
       isSpecialOffer: authProd.isSpecialOffer,
       isNew: authProd.isNew,
-      availableBranches: authProd.availableBranches,
-    };
-  });
+      availableBranches: authProd.availableBranches ? [...authProd.availableBranches] : undefined,
+    });
+  }
 
   if (tamperingDetected) {
     appendSecurityLog({
       category: 'cart_guard',
-      action: 'assistant_price_tamper_blocked',
+      action: droppedFakeCount > 0 ? 'assistant_fake_product_dropped' : 'assistant_price_tamper_blocked',
       actor: 'visitor',
       ip,
       severity: 'critical',
-      details: 'تمت محاولة تمرير سعر معدّل من المتصفح إلى المساعد الذكي وتم فرض الأسعار الأصلية من الخادم.',
+      details: `رُصد تلاعب بكتالوج المساعد الذكي: أُسقط ${droppedFakeCount} منتج غير موجود، وصُحّحت بيانات ${overriddenCount} منتج من الخادم.`,
     });
     pushSecurityAlert({
-      severity: 'warning',
+      severity: droppedFakeCount > 0 ? 'critical' : 'warning',
       category: 'price_tampering',
       ip,
-      title: 'محاولة تلاعب بسعر منتج في المساعد الذكي',
-      message: 'أرسل متصفح زائر سعراً مخالفاً للسعر المسجل على الخادم وتم تجاهل السعر المزيف.',
+      title: droppedFakeCount > 0 ? 'محاولة حقن منتجات وهمية في المساعد الذكي' : 'محاولة تلاعب بسعر/بيانات منتج في المساعد الذكي',
+      message: `تم إسقاط ${droppedFakeCount} منتج وهمي وتصحيح ${overriddenCount} منتج بالاعتماد على بيانات الخادم الموثوقة فقط.`,
     });
   }
 
-  return { items: verified, tamperingDetected };
+  return { items: verified, tamperingDetected, droppedFakeCount, overriddenCount };
 }
 
 export interface ServerCartItemInput {

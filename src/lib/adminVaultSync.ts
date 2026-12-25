@@ -19,28 +19,67 @@ export function isSignedInAsVerifiedOwner(): boolean {
   );
 }
 
+const SCRYPT_HASH_REGEX = /^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$/;
+const ENC_ENVELOPE_REGEX = /^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$/;
+
+export function isValidVaultPayloadShape(vault: AdminVaultPayload | null | undefined): boolean {
+  if (!vault || typeof vault !== 'object') return false;
+  if (!SCRYPT_HASH_REGEX.test(vault.passwordHash || '')) return false;
+  if (!Array.isArray(vault.recoveryCodeHashes) || vault.recoveryCodeHashes.length > 12) return false;
+  if (!vault.recoveryCodeHashes.every((h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h))) {
+    return false;
+  }
+  if (vault.twoFactorEnabled) {
+    if (
+      typeof vault.twoFactorSecretEnc !== 'string' ||
+      vault.twoFactorSecretEnc.length > 1024 ||
+      !ENC_ENVELOPE_REGEX.test(vault.twoFactorSecretEnc)
+    ) {
+      return false;
+    }
+  } else if (vault.twoFactorSecretEnc && !ENC_ENVELOPE_REGEX.test(vault.twoFactorSecretEnc)) {
+    return false;
+  }
+  return true;
+}
+
+export function areVaultPayloadsEquivalent(a: AdminVaultPayload, b: AdminVaultPayload): boolean {
+  if (a.passwordHash !== b.passwordHash) return false;
+  if (Boolean(a.twoFactorEnabled) !== Boolean(b.twoFactorEnabled)) return false;
+  if ((a.twoFactorSecretEnc || '') !== (b.twoFactorSecretEnc || '')) return false;
+  if ((a.keyMode || 'vault') !== (b.keyMode || 'vault')) return false;
+  if ((a.vaultKeyHex || '').toLowerCase() !== (b.vaultKeyHex || '').toLowerCase()) return false;
+  const aHashes = [...(a.recoveryCodeHashes || [])].sort();
+  const bHashes = [...(b.recoveryCodeHashes || [])].sort();
+  if (aHashes.length !== bHashes.length) return false;
+  for (let i = 0; i < aHashes.length; i += 1) {
+    if (aHashes[i] !== bHashes[i]) return false;
+  }
+  return true;
+}
+
 function sanitizeVaultForFirestore(vault: AdminVaultPayload): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     version: 1,
     passwordHash: vault.passwordHash,
     twoFactorEnabled: Boolean(vault.twoFactorEnabled),
     recoveryCodeHashes: Array.isArray(vault.recoveryCodeHashes)
-      ? vault.recoveryCodeHashes.slice(0, 12)
+      ? vault.recoveryCodeHashes.filter((h) => SCRYPT_HASH_REGEX.test(h)).slice(0, 12)
       : [],
     keyMode: vault.keyMode === 'env' ? 'env' : 'vault',
     updatedAtIso: vault.updatedAtIso || new Date().toISOString(),
     updatedAt: serverTimestamp(),
   };
-  if (typeof vault.twoFactorSecretEnc === 'string' && vault.twoFactorSecretEnc.length > 0) {
-    payload.twoFactorSecretEnc = vault.twoFactorSecretEnc.slice(0, 1024);
-  }
   if (
-    vault.keyMode === 'vault' &&
-    typeof vault.vaultKeyHex === 'string' &&
-    /^[0-9a-fA-F]{64}$/.test(vault.vaultKeyHex)
+    typeof vault.twoFactorSecretEnc === 'string' &&
+    vault.twoFactorSecretEnc.length > 0 &&
+    vault.twoFactorSecretEnc.length <= 1024 &&
+    ENC_ENVELOPE_REGEX.test(vault.twoFactorSecretEnc)
   ) {
-    payload.vaultKeyHex = vault.vaultKeyHex.toLowerCase();
+    payload.twoFactorSecretEnc = vault.twoFactorSecretEnc;
   }
+  // Security hardening: never store raw vaultKeyHex alongside encrypted 2FA data in Firestore.
+  // Keys must reside separately in ADMIN_SESSION_SECRET / Secret Manager or local 0o600 .security/master.key.
   return payload;
 }
 
@@ -111,6 +150,9 @@ export async function syncAdminVaultWithFirestore(): Promise<VaultSyncOutcome> {
     const localVault = serverRes.vault;
 
     if (!cloudVault) {
+      if (!isValidVaultPayloadShape(localVault)) {
+        return { status: 'error', message: 'بيانات الخزنة المحلية غير مكتملة أو غير صالحة.' };
+      }
       const saved = await saveAdminVaultToFirestore(localVault);
       if (!saved) {
         return { status: 'error', message: 'تعذّر حفظ بيانات الحماية في السحابة.' };
@@ -120,26 +162,36 @@ export async function syncAdminVaultWithFirestore(): Promise<VaultSyncOutcome> {
 
     const localMs = Date.parse(localVault.updatedAtIso || '');
     const cloudMs = Date.parse(cloudVault.updatedAtIso || '');
+    const localValid = isValidVaultPayloadShape(localVault);
+    const cloudValid = isValidVaultPayloadShape(cloudVault);
 
-    // Prefer whichever record is strictly newer — and never silently drop 2FA on an accidental empty bootstrap
+    if (!cloudValid && !localValid) {
+      return { status: 'error', message: 'فشل التحقق من سلامة بيانات الخزنة المحلية والسحابية.' };
+    }
+
+    // Never overwrite a valid cloud 2FA vault with an incomplete/older local record
     const cloudHas2faAndLocalDoesNot =
-      cloudVault.twoFactorEnabled && !localVault.twoFactorEnabled && localVault.recoveryCodeHashes.length === 0;
+      cloudVault.twoFactorEnabled &&
+      (!localVault.twoFactorEnabled || !localVault.twoFactorSecretEnc);
 
-    if (
-      (Number.isFinite(cloudMs) && Number.isFinite(localMs) && cloudMs > localMs) ||
-      cloudHas2faAndLocalDoesNot
-    ) {
+    const shouldRestoreCloud =
+      cloudValid &&
+      (!localValid ||
+        (Number.isFinite(cloudMs) && Number.isFinite(localMs) && cloudMs > localMs) ||
+        cloudHas2faAndLocalDoesNot);
+
+    if (shouldRestoreCloud) {
       const idToken = await auth.currentUser.getIdToken();
       await restoreServerAdminVaultAPI(idToken, cloudVault);
       return { status: 'restored_from_cloud', twoFactorEnabled: cloudVault.twoFactorEnabled };
     }
 
-    if (
-      cloudVault.passwordHash === localVault.passwordHash &&
-      Boolean(cloudVault.twoFactorEnabled) === Boolean(localVault.twoFactorEnabled) &&
-      cloudVault.recoveryCodeHashes.length === localVault.recoveryCodeHashes.length
-    ) {
+    if (areVaultPayloadsEquivalent(cloudVault, localVault)) {
       return { status: 'synced_to_cloud', twoFactorEnabled: localVault.twoFactorEnabled };
+    }
+
+    if (!localValid) {
+      return { status: 'error', message: 'تم رفض تحديث السحابة لأن الخزنة المحلية غير مكتملة.' };
     }
 
     const saved = await saveAdminVaultToFirestore(localVault);
