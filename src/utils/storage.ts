@@ -246,6 +246,10 @@ export function getTodayISO(): string {
   return `${y}-${m}-${d}`;
 }
 
+export function getTodayUTCISO(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
 export function getProductStatus(product: Product, nowMs: number = Date.now()): ProductStatus {
   if (!product.isActive) return 'hidden';
 

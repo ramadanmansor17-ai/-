@@ -228,12 +228,14 @@ export function confirmTwoFactorAPI(
   });
 }
 
-export function disableTwoFactorAPI(password: string, code: string): Promise<{ ok: true }> {
-  return apiJson('/api/admin/auth/2fa/disable', {
+export async function disableTwoFactorAPI(password: string, code: string): Promise<{ ok: true }> {
+  const res = await apiJson<{ ok: true }>('/api/admin/auth/2fa/disable', {
     method: 'POST',
     requireAuth: true,
     body: JSON.stringify({ password, code }),
   });
+  setAdminBearerToken(null);
+  return res;
 }
 
 export async function changeAdminPasswordAPI(params: {

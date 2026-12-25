@@ -11,12 +11,28 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function pad2(n) {
+      return n < 10 ? '0' + string(n) : string(n);
+    }
+
+    function isLeapYear(year) {
+      return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    }
+
     function isValidDateKey(dateKey) {
       return dateKey is string &&
         dateKey.size() == 10 &&
         dateKey.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$') &&
         !dateKey.matches('^20[2-9][0-9]-02-3[01]$') &&
-        !dateKey.matches('^20[2-9][0-9]-(04|06|09|11)-31$');
+        !dateKey.matches('^20[2-9][0-9]-(04|06|09|11)-31$') &&
+        (
+          !dateKey.matches('^20[2-9][0-9]-02-29$') ||
+          isLeapYear(int(dateKey[0:4]))
+        );
+    }
+
+    function isCurrentUtcDateKey(dateKey) {
+      return dateKey == string(request.time.year()) + '-' + pad2(request.time.month()) + '-' + pad2(request.time.day());
     }
 
     function incoming() {
@@ -69,20 +85,52 @@ service cloud.firestore {
       return idx >= list.size() || (list[idx] is string && list[idx].size() >= 1 && list[idx].size() <= maxLen);
     }
 
+    function isValidStringSlice0to9(list) {
+      return isValidListStringAt(list, 0, 100) &&
+        isValidListStringAt(list, 1, 100) &&
+        isValidListStringAt(list, 2, 100) &&
+        isValidListStringAt(list, 3, 100) &&
+        isValidListStringAt(list, 4, 100) &&
+        isValidListStringAt(list, 5, 100) &&
+        isValidListStringAt(list, 6, 100) &&
+        isValidListStringAt(list, 7, 100) &&
+        isValidListStringAt(list, 8, 100) &&
+        isValidListStringAt(list, 9, 100);
+    }
+
+    function isValidStringSlice10to19(list) {
+      return isValidListStringAt(list, 10, 100) &&
+        isValidListStringAt(list, 11, 100) &&
+        isValidListStringAt(list, 12, 100) &&
+        isValidListStringAt(list, 13, 100) &&
+        isValidListStringAt(list, 14, 100) &&
+        isValidListStringAt(list, 15, 100) &&
+        isValidListStringAt(list, 16, 100) &&
+        isValidListStringAt(list, 17, 100) &&
+        isValidListStringAt(list, 18, 100) &&
+        isValidListStringAt(list, 19, 100);
+    }
+
+    function isValidStringSlice20to29(list) {
+      return isValidListStringAt(list, 20, 100) &&
+        isValidListStringAt(list, 21, 100) &&
+        isValidListStringAt(list, 22, 100) &&
+        isValidListStringAt(list, 23, 100) &&
+        isValidListStringAt(list, 24, 100) &&
+        isValidListStringAt(list, 25, 100) &&
+        isValidListStringAt(list, 26, 100) &&
+        isValidListStringAt(list, 27, 100) &&
+        isValidListStringAt(list, 28, 100) &&
+        isValidListStringAt(list, 29, 100);
+    }
+
     function isOptionalStringList(data, key, maxSize) {
       return !(key in data) || (
         data[key] is list &&
         data[key].size() <= maxSize &&
-        isValidListStringAt(data[key], 0, 100) &&
-        isValidListStringAt(data[key], 1, 100) &&
-        isValidListStringAt(data[key], 2, 100) &&
-        isValidListStringAt(data[key], 3, 100) &&
-        isValidListStringAt(data[key], 4, 100) &&
-        isValidListStringAt(data[key], 5, 100) &&
-        isValidListStringAt(data[key], 6, 100) &&
-        isValidListStringAt(data[key], 7, 100) &&
-        isValidListStringAt(data[key], 8, 100) &&
-        isValidListStringAt(data[key], 9, 100)
+        isValidStringSlice0to9(data[key]) &&
+        (maxSize <= 10 || isValidStringSlice10to19(data[key])) &&
+        (maxSize <= 20 || isValidStringSlice20to29(data[key]))
       );
     }
 
@@ -453,8 +501,9 @@ service cloud.firestore {
       allow get: if isValidDateKey(dateKey) && isAdmin();
       allow list: if isAdmin();
 
-      // Visitors can create today's counter with exactly count == 1.
+      // Visitors can create today's (UTC) counter with exactly count == 1.
       allow create: if isValidDateKey(dateKey) &&
+        isCurrentUtcDateKey(dateKey) &&
         incoming().keys().hasAll(['date', 'count', 'updatedAt']) &&
         incoming().keys().hasOnly(['date', 'count', 'updatedAt']) &&
         incoming().date is string &&
@@ -464,8 +513,9 @@ service cloud.firestore {
         incoming().updatedAt is timestamp &&
         incoming().updatedAt == request.time;
 
-      // Visitors can only increment count by exactly +1 up to the safe upper cap.
+      // Visitors can only increment today's (UTC) count by exactly +1 up to the safe upper cap.
       allow update: if isValidDateKey(dateKey) &&
+        isCurrentUtcDateKey(dateKey) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt']) &&
         incoming().date == existing().date &&
         incoming().count is int &&
@@ -496,6 +546,7 @@ service cloud.firestore {
       allow list: if isAdmin();
 
       allow create: if isValidDateKey(dateKey) &&
+        isCurrentUtcDateKey(dateKey) &&
         incoming().keys().hasAll(['date', 'textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
         incoming().keys().hasOnly(['date', 'textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
         incoming().date == dateKey &&
@@ -508,6 +559,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow update: if isValidDateKey(dateKey) &&
+        isCurrentUtcDateKey(dateKey) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['textCount', 'voiceCount', 'imageCount', 'assistantCount', 'updatedAt']) &&
         incoming().date == existing().date &&
         isValidChannelCounter(incoming().textCount) &&
@@ -552,8 +604,10 @@ service cloud.firestore {
         incoming().id == existing().id &&
         incoming().query == existing().query &&
         incoming().count is int && existing().count is int && incoming().count == existing().count + 1 &&
+        incoming().count <= 100000000 &&
         incoming().zeroResultCount is int && existing().zeroResultCount is int &&
         (incoming().zeroResultCount == existing().zeroResultCount || incoming().zeroResultCount == existing().zeroResultCount + 1) &&
+        incoming().zeroResultCount <= 100000000 &&
         isValidSearchChannel(incoming().lastChannel) &&
         incoming().updatedAt is timestamp &&
         incoming().updatedAt == request.time;
@@ -631,6 +685,7 @@ service cloud.firestore {
     function isValidRecoveryHashList(list) {
       return list is list &&
         list.size() <= 12 &&
+        list.toSet().size() == list.size() &&
         isValidRecoveryHashAt(list, 0) &&
         isValidRecoveryHashAt(list, 1) &&
         isValidRecoveryHashAt(list, 2) &&

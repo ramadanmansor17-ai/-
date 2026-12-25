@@ -44,6 +44,7 @@ import {
   getPendingCloudSync,
   getProductStatus,
   getTodayISO,
+  getTodayUTCISO,
   loadCategories,
   loadFlyers,
   loadProducts,
@@ -763,7 +764,7 @@ export default function App() {
   // Record one daily visit per customer browser (skipping owner/admin sessions)
   useEffect(() => {
     if (!authReady || isSessionUnlocked || isCloudAdmin) return;
-    void recordDailyVisit(getTodayISO());
+    void recordDailyVisit(getTodayUTCISO());
   }, [authReady, isSessionUnlocked, isCloudAdmin]);
 
   const scheduleDeferredFlush = useCallback(
@@ -1622,7 +1623,7 @@ export default function App() {
   const handleRecordChannel = useCallback(
     (channel: SearchChannel) => {
       if (isSessionUnlocked || isCloudAdmin) return;
-      void recordSearchChannelUsage(getTodayISO(), channel);
+      void recordSearchChannelUsage(getTodayUTCISO(), channel);
     },
     [isSessionUnlocked, isCloudAdmin]
   );
@@ -1646,7 +1647,7 @@ export default function App() {
         suggestedCategoryId: parsed.suggestedCategoryId,
       });
       if (!isSessionUnlocked && !isCloudAdmin) {
-        void recordSearchChannelUsage(getTodayISO(), channel);
+        void recordSearchChannelUsage(getTodayUTCISO(), channel);
         void recordSearchQueryStat(q, normalizeArabic(q), hits.length === 0, channel);
       }
     },

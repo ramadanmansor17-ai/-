@@ -561,22 +561,32 @@ export interface AdminVaultPayload {
 }
 
 const SCRYPT_HASH_REGEX = /^scrypt:[0-9a-fA-F]{64}:[0-9a-fA-F]{128}$/;
+const ENC_ENVELOPE_REGEX = /^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$/;
 
 export function exportAdminVaultPayload(): AdminVaultPayload | null {
   const creds = readCredentials();
   if (!creds || !SCRYPT_HASH_REGEX.test(creds.passwordHash)) return null;
   const keyMode = getVaultKeyMode();
+  const uniqueRecoveryHashes = Array.from(
+    new Set(
+      (creds.recoveryCodeHashes ?? []).filter(
+        (h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h)
+      )
+    )
+  ).slice(0, 12);
   const payload: AdminVaultPayload = {
     version: 1,
     passwordHash: creds.passwordHash,
     twoFactorEnabled: Boolean(creds.twoFactorEnabled),
-    recoveryCodeHashes: (creds.recoveryCodeHashes ?? [])
-      .filter((h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h))
-      .slice(0, 12),
+    recoveryCodeHashes: uniqueRecoveryHashes,
     keyMode,
     updatedAtIso: creds.updatedAt || new Date().toISOString(),
   };
-  if (typeof creds.twoFactorSecretEnc === 'string' && creds.twoFactorSecretEnc.length <= 1024) {
+  if (
+    typeof creds.twoFactorSecretEnc === 'string' &&
+    creds.twoFactorSecretEnc.length <= 1024 &&
+    ENC_ENVELOPE_REGEX.test(creds.twoFactorSecretEnc)
+  ) {
     payload.twoFactorSecretEnc = creds.twoFactorSecretEnc;
   }
   // Never export raw vaultKeyHex alongside twoFactorSecretEnc (key separation / defense-in-depth).
@@ -603,24 +613,46 @@ export function restoreAdminVaultFromOwner(
     return { ok: false, error: 'بصمة كلمة المرور في الخزنة غير صالحة.' };
   }
   const twoFactorEnabled = Boolean(v.twoFactorEnabled);
-  const twoFactorSecretEnc =
-    typeof v.twoFactorSecretEnc === 'string' && v.twoFactorSecretEnc.length <= 1024
-      ? v.twoFactorSecretEnc
-      : undefined;
+  const rawEnc =
+    typeof v.twoFactorSecretEnc === 'string' ? v.twoFactorSecretEnc.trim() : '';
+  if (rawEnc && (rawEnc.length > 1024 || !ENC_ENVELOPE_REGEX.test(rawEnc))) {
+    return {
+      ok: false,
+      error: 'صيغة سر المصادقة الثنائية المشفّر في الخزنة غير صالحة.',
+    };
+  }
+  const twoFactorSecretEnc = rawEnc || undefined;
   const keyMode: 'env' | 'vault' = v.keyMode === 'env' ? 'env' : 'vault';
+  const rawVaultKey =
+    typeof v.vaultKeyHex === 'string' ? v.vaultKeyHex.trim() : '';
+  if (rawVaultKey && twoFactorSecretEnc) {
+    return {
+      ok: false,
+      error: 'مرفوض أمنياً: لا يُسمح بتخزين vaultKeyHex بجانب twoFactorSecretEnc في نفس الخزنة.',
+    };
+  }
   const vaultKeyHex =
-    typeof v.vaultKeyHex === 'string' && /^[0-9a-fA-F]{64}$/.test(v.vaultKeyHex)
-      ? v.vaultKeyHex
-      : undefined;
+    rawVaultKey && /^[0-9a-fA-F]{64}$/.test(rawVaultKey) ? rawVaultKey : undefined;
   const recoveryCodeHashes = Array.isArray(v.recoveryCodeHashes)
-    ? v.recoveryCodeHashes
-        .filter((h): h is string => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h))
-        .slice(0, 12)
+    ? Array.from(
+        new Set(
+          v.recoveryCodeHashes.filter(
+            (h): h is string => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h)
+          )
+        )
+      ).slice(0, 12)
     : [];
   const updatedAtIso =
     typeof v.updatedAtIso === 'string' && v.updatedAtIso.length >= 10 && v.updatedAtIso.length <= 64
       ? v.updatedAtIso
       : new Date().toISOString();
+
+  if (twoFactorEnabled && !twoFactorSecretEnc) {
+    return {
+      ok: false,
+      error: 'بيانات الخزنة غير مكتملة: تم تفعيل 2FA بدون سر تشفير صالح.',
+    };
+  }
 
   const existing = readCredentials();
   if (existing) {
@@ -1282,6 +1314,11 @@ export function changeAdminPassword(params: {
   if (!creds) {
     return { ok: false, error: 'ملف بيانات المدير غير مهيأ.' };
   }
+  // Validate new password strength BEFORE consuming a TOTP replay window step.
+  const strength = validateStrongPassword(newPassword);
+  if (!strength.valid) {
+    return { ok: false, error: strength.reason };
+  }
   if (creds.twoFactorEnabled && creds.twoFactorSecretEnc) {
     const secret = decryptAtRest(creds.twoFactorSecretEnc);
     const lastStep = Math.max(creds.lastUsedTotpStep ?? -1, totpReplayGuard.get('admin_totp') ?? -1);
@@ -1295,10 +1332,6 @@ export function changeAdminPassword(params: {
     }
     creds.lastUsedTotpStep = check.step;
     totpReplayGuard.set('admin_totp', check.step);
-  }
-  const strength = validateStrongPassword(newPassword);
-  if (!strength.valid) {
-    return { ok: false, error: strength.reason };
   }
 
   creds.passwordHash = hashSecretScrypt(newPassword.trim());
@@ -1449,6 +1482,7 @@ export async function recoverAdminWithFirebaseOwnerIdToken(params: {
     passwordHash: hashSecretScrypt(newPassword.trim()),
     twoFactorEnabled: existingCreds?.twoFactorEnabled ?? false,
     twoFactorSecretEnc: existingCreds?.twoFactorSecretEnc,
+    lastUsedTotpStep: existingCreds?.lastUsedTotpStep,
     recoveryCodeHashes: existingCreds?.recoveryCodeHashes ?? [],
     updatedAt: new Date().toISOString(),
   };

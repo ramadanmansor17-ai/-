@@ -30,8 +30,9 @@ const VALID_HASH = 'a1b2c3d4e5f60718';
 const VALID_HASH_2 = 'deadbeefcafebabe';
 const VALID_SCRYPT = `scrypt:${'a'.repeat(64)}:${'b'.repeat(128)}`;
 const VALID_VAULT_KEY = 'f'.repeat(64);
-const DATE_KEY = '2026-12-25';
-const DATE_KEY_2 = '2026-12-26';
+const VALID_ENC_SECRET = `${'a'.repeat(24)}:${'b'.repeat(32)}:${'c'.repeat(32)}`;
+const DATE_KEY = new Date().toISOString().slice(0, 10);
+const DATE_KEY_2 = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 const CLIENT_PAST_TS = Timestamp.fromDate(new Date('2025-01-01T00:00:00Z'));
 
 function settingsPayload(overrides?: Record<string, unknown>): Record<string, unknown> {
@@ -609,10 +610,11 @@ async function main(): Promise<void> {
       await assertFails(getDocs(collection(ownerDb, 'admins')));
       await assertFails(getDocs(collection(adminDb, 'admins')));
     });
-    await runCase('admins', 'create/delete restricted to admins; update denied for everyone', async () => {
+    await runCase('admins', 'create/delete restricted to owner only; update denied for everyone', async () => {
       await assertFails(setDoc(doc(visitorDb, 'admins', 'a-v'), adminPayload()));
       await assertFails(setDoc(doc(regularUserDb, 'admins', 'user-1'), adminPayload()));
       await assertFails(setDoc(doc(unverifiedOwnerDb, 'admins', 'a-uo'), adminPayload()));
+      await assertFails(setDoc(doc(adminDb, 'admins', 'a-by-secondary'), adminPayload()));
 
       await assertSucceeds(setDoc(doc(ownerDb, 'admins', 'admin-new-1'), adminPayload()));
       await assertFails(setDoc(doc(ownerDb, 'admins', 'admin-extra'), adminPayload({ extra: true })));
@@ -625,6 +627,7 @@ async function main(): Promise<void> {
       await assertFails(updateDoc(doc(ownerDb, 'admins', SECONDARY_ADMIN_UID), { email: 'x@emranmall.example' }));
       await assertFails(updateDoc(doc(adminDb, 'admins', SECONDARY_ADMIN_UID), { role: 'admin' }));
       await assertFails(deleteDoc(doc(regularUserDb, 'admins', 'admin-new-1')));
+      await assertFails(deleteDoc(doc(adminDb, 'admins', 'admin-new-1')));
       await assertSucceeds(deleteDoc(doc(ownerDb, 'admins', 'admin-new-1')));
     });
 
@@ -636,12 +639,11 @@ async function main(): Promise<void> {
       await assertSucceeds(getDocs(collection(adminDb, 'dailyVisits')));
       await assertFails(deleteDoc(doc(ownerDb, 'dailyVisits', DATE_KEY)));
     });
-    await runCase('dailyVisits', 'visitor can create count=1 and increment by +1 only', async () => {
+    await runCase('dailyVisits', 'visitor can create today UTC count=1 and increment by +1 only; past/future rejected', async () => {
       await assertFails(setDoc(doc(visitorDb, 'dailyVisits', 'bad-date'), dailyVisitCreatePayload('bad-date')));
-      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { count: 2 })));
-      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { date: '2026-01-01' })));
-      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2, { updatedAt: CLIENT_PAST_TS })));
-      await assertSucceeds(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2)));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', '2026-02-31'), dailyVisitCreatePayload('2026-02-31')));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY_2), dailyVisitCreatePayload(DATE_KEY_2)));
+      await assertFails(setDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), dailyVisitCreatePayload(DATE_KEY, { count: 2 })));
       await assertSucceeds(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 6, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 8, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'dailyVisits', DATE_KEY), { count: 5, updatedAt: serverTimestamp() }));
@@ -656,17 +658,18 @@ async function main(): Promise<void> {
       await assertSucceeds(getDoc(doc(ownerDb, 'searchStats', DATE_KEY)));
       await assertSucceeds(getDocs(collection(adminDb, 'searchStats')));
     });
-    await runCase('searchStats', 'create sum==1 and update single +1 increment only', async () => {
-      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { voiceCount: 1 })));
-      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { textCount: 2 })));
-      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2, { updatedAt: CLIENT_PAST_TS })));
-      await assertSucceeds(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2)));
+    await runCase('searchStats', 'today UTC single +1 increment only; past/forged calendar/cap rejected', async () => {
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY_2), searchStatsCreatePayload(DATE_KEY_2)));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', '2026-02-31'), searchStatsCreatePayload('2026-02-31')));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY), searchStatsCreatePayload(DATE_KEY, { voiceCount: 1 })));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY), searchStatsCreatePayload(DATE_KEY, { textCount: 2 })));
+      await assertFails(setDoc(doc(visitorDb, 'searchStats', DATE_KEY), searchStatsCreatePayload(DATE_KEY, { updatedAt: CLIENT_PAST_TS })));
       await assertSucceeds(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { voiceCount: 2, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 4, voiceCount: 3, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 2, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { date: '2026-01-01', textCount: 4, updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(visitorDb, 'searchStats', DATE_KEY), { textCount: 100000001, updatedAt: serverTimestamp() }));
-      await assertSucceeds(deleteDoc(doc(ownerDb, 'searchStats', DATE_KEY_2)));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'searchStats', DATE_KEY)));
     });
 
     // ==================== I. searchQueries ====================
@@ -745,14 +748,32 @@ async function main(): Promise<void> {
       await assertFails(setDoc(doc(adminDb, 'adminVault', 'config'), adminVaultPayload()));
       await assertFails(updateDoc(doc(adminDb, 'adminVault', 'config'), { twoFactorEnabled: true, updatedAt: serverTimestamp() }));
     });
-    await runCase('adminVault', 'validate schema fields on create/update for owner', async () => {
+    await runCase('adminVault', 'validate schema fields on create/update for owner (encrypted envelope & no key co-location)', async () => {
       await assertSucceeds(
         updateDoc(doc(ownerDb, 'adminVault', 'config'), {
           twoFactorEnabled: true,
-          twoFactorSecretEnc: 'encrypted-secret',
-          keyMode: 'vault',
-          vaultKeyHex: VALID_VAULT_KEY,
+          twoFactorSecretEnc: VALID_ENC_SECRET,
+          keyMode: 'env',
           updatedAtIso: '2026-12-25T10:00:00.000Z',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'adminVault', 'config'), {
+          twoFactorSecretEnc: 'encrypted-secret',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'adminVault', 'config'), {
+          twoFactorSecretEnc: VALID_ENC_SECRET,
+          vaultKeyHex: VALID_VAULT_KEY,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'adminVault', 'config'), {
+          recoveryCodeHashes: [VALID_SCRYPT, VALID_SCRYPT],
           updatedAt: serverTimestamp(),
         })
       );

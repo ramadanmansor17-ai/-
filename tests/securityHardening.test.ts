@@ -794,6 +794,171 @@ async function main() {
       assert.ok(!allowed.has('https://attacker.example'));
       assert.ok(!allowed.has('http://shop.emranmall.example'));
     });
+
+    // T25: restoreAdminVaultFromOwner strictly rejects plaintext 2FA, co-located vaultKeyHex, and incomplete 2FA; deduplicates recovery hashes
+    await runTest('T25', 'رفض استعادة خزنة غير مشفرة أو تجمع vaultKeyHex أو ناقصة ومنع تكرار رموز الاسترداد', () => {
+      const hashPwd = securityStore.hashSecretScrypt(STRONG_PASSWORD);
+      const hashRecA = securityStore.hashSecretScrypt('RecA-1111-2222');
+      const encValid = `${'a'.repeat(24)}:${'b'.repeat(32)}:${'c'.repeat(32)}`;
+      const futureIso = new Date(origDateNow() + 60_000).toISOString();
+
+      // Plaintext twoFactorSecretEnc rejected
+      const badPlain = securityStore.restoreAdminVaultFromOwner(
+        {
+          version: 1,
+          passwordHash: hashPwd,
+          twoFactorEnabled: true,
+          twoFactorSecretEnc: 'PLAIN_UNENCRYPTED_SECRET',
+          recoveryCodeHashes: [hashRecA],
+          keyMode: 'env',
+          updatedAtIso: futureIso,
+        },
+        '10.0.3.1',
+        'owner@example.test'
+      );
+      assert.equal(badPlain.ok, false);
+
+      // Co-located vaultKeyHex + twoFactorSecretEnc rejected
+      const badColocated = securityStore.restoreAdminVaultFromOwner(
+        {
+          version: 1,
+          passwordHash: hashPwd,
+          twoFactorEnabled: true,
+          twoFactorSecretEnc: encValid,
+          vaultKeyHex: 'f'.repeat(64),
+          recoveryCodeHashes: [hashRecA],
+          keyMode: 'vault',
+          updatedAtIso: futureIso,
+        },
+        '10.0.3.1',
+        'owner@example.test'
+      );
+      assert.equal(badColocated.ok, false);
+
+      // twoFactorEnabled=true without twoFactorSecretEnc rejected (no silent downgrade)
+      const badIncomplete = securityStore.restoreAdminVaultFromOwner(
+        {
+          version: 1,
+          passwordHash: hashPwd,
+          twoFactorEnabled: true,
+          recoveryCodeHashes: [hashRecA],
+          keyMode: 'env',
+          updatedAtIso: futureIso,
+        },
+        '10.0.3.1',
+        'owner@example.test'
+      );
+      assert.equal(badIncomplete.ok, false);
+
+      // Duplicate recoveryCodeHashes deduplicated on valid restore
+      const deduped = securityStore.restoreAdminVaultFromOwner(
+        {
+          version: 1,
+          passwordHash: hashPwd,
+          twoFactorEnabled: false,
+          recoveryCodeHashes: [hashRecA, hashRecA],
+          keyMode: 'env',
+          updatedAtIso: futureIso,
+        },
+        '10.0.3.1',
+        'owner@example.test'
+      );
+      assert.equal(deduped.ok, true);
+      const exported = securityStore.exportAdminVaultPayload();
+      assert.ok(exported);
+      assert.equal(exported!.recoveryCodeHashes.length, 1);
+    });
+
+    // T26: isValidVaultPayloadShape rejects duplicate recovery hashes and co-located vaultKeyHex
+    await runTest('T26', 'رفض تكرار رموز الاسترداد أو تجاور vaultKeyHex مع twoFactorSecretEnc في فحص بنية الخزنة', () => {
+      const hashPwd = securityStore.hashSecretScrypt(STRONG_PASSWORD);
+      const hashRecA = securityStore.hashSecretScrypt('RecA-1111-2222');
+      const encValid = `${'a'.repeat(24)}:${'b'.repeat(32)}:${'c'.repeat(32)}`;
+      const base = {
+        version: 1 as const,
+        passwordHash: hashPwd,
+        twoFactorEnabled: true,
+        twoFactorSecretEnc: encValid,
+        recoveryCodeHashes: [hashRecA],
+        keyMode: 'env' as const,
+        updatedAtIso: new Date().toISOString(),
+      };
+      assert.equal(vaultSync.isValidVaultPayloadShape(base), true);
+      assert.equal(
+        vaultSync.isValidVaultPayloadShape({ ...base, recoveryCodeHashes: [hashRecA, hashRecA] }),
+        false
+      );
+      assert.equal(
+        vaultSync.isValidVaultPayloadShape({ ...base, vaultKeyHex: 'f'.repeat(64) }),
+        false
+      );
+    });
+
+    // T27: changeAdminPassword validates weak newPassword before consuming TOTP step
+    await runTest('T27', 'عدم استهلاك رمز TOTP عند إدخال كلمة مرور جديدة ضعيفة أثناء التغيير', async () => {
+      const setupSess = securityStore.createAdminSession('10.0.3.2', TEST_UA, false);
+      const setup = await securityStore.beginTwoFactorSetup('10.0.3.2');
+      assert.equal(setup.ok, true);
+      const sec = setup.manualKey!;
+      const nowA = origDateNow();
+      const conf = securityStore.confirmTwoFactorSetup(totp.generateTotpCode(sec, nowA), '10.0.3.2', setupSess.session.id);
+      assert.equal(conf.ok, true);
+
+      const nextMs = (Math.floor(nowA / 1000 / 30) + 2) * 30_000;
+      Date.now = () => nextMs;
+      try {
+        const freshCode = totp.generateTotpCode(sec, nextMs);
+        // Attempt with weak newPassword -> fails cleanly without consuming freshCode
+        const weakAttempt = securityStore.changeAdminPassword({
+          currentPassword: STRONG_PASSWORD,
+          newPassword: 'short',
+          totpCode: freshCode,
+          currentSessionId: setupSess.session.id,
+          userAgent: TEST_UA,
+          ip: '10.0.3.2',
+        });
+        assert.equal(weakAttempt.ok, false);
+
+        // Same freshCode still works on immediate retry with a strong password
+        const validAttempt = securityStore.changeAdminPassword({
+          currentPassword: STRONG_PASSWORD,
+          newPassword: NEW_PASSWORD,
+          totpCode: freshCode,
+          currentSessionId: setupSess.session.id,
+          userAgent: TEST_UA,
+          ip: '10.0.3.2',
+        });
+        assert.equal(validAttempt.ok, true);
+        assert.ok(validAttempt.sessionToken);
+      } finally {
+        Date.now = origDateNow;
+      }
+    });
+
+    // T28: getTodayUTCISO returns canonical UTC YYYY-MM-DD
+    await runTest('T28', 'مطابقة getTodayUTCISO لتاريخ الخادم العالمي UTC بصيغة YYYY-MM-DD', async () => {
+      const storageUtils = await import(moduleUrl('src/utils/storage.ts'));
+      const utcKey = storageUtils.getTodayUTCISO();
+      assert.match(utcKey, /^\d{4}-\d{2}-\d{2}$/);
+      assert.equal(utcKey, new Date().toISOString().slice(0, 10));
+    });
+
+    // T29: STATIC_RULE_CHECK (NOT Emulator execution) verifying all 18 gap guards exist in firestore.rules
+    await runTest('T29', 'STATIC_RULE_CHECK: وجود جميع ضوابط الثغرات الـ18 في نص firestore.rules (لا يعوّض Emulator)', () => {
+      const rules = fs.readFileSync(path.join(origCwd, 'firestore.rules'), 'utf8');
+      assert.ok(rules.includes('isLeapYear(int(dateKey[0:4]))'), 'leap-year check missing');
+      assert.ok(rules.includes('isCurrentUtcDateKey(dateKey)'), 'UTC date check missing');
+      assert.ok(rules.includes('list.toSet().size() == list.size()'), 'unique recovery hash check missing');
+      assert.ok(rules.includes('isValidRecoveryHashAt(list, 11)'), 'full recovery hash list check missing');
+      assert.ok(rules.includes('isValidStringSlice20to29'), 'full string list check missing');
+      assert.ok(rules.includes("incoming().count <= 100000000"), 'dailyVisits/productSearches cap missing');
+      assert.ok(rules.includes('isValidChannelCounter(incoming().textCount)'), 'searchStats update cap missing');
+      assert.ok(rules.includes('exists(/databases/$(database)/documents/products/$(productId))'), 'productSearches exists check missing');
+      assert.ok(rules.includes('existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))'), 'flyers category check missing');
+      assert.ok(rules.includes("!(('vaultKeyHex' in data) && ('twoFactorSecretEnc' in data))"), 'vaultKeyHex co-location guard missing');
+      assert.ok(rules.includes('^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$'), 'twoFactorSecretEnc envelope check missing');
+      assert.ok(rules.includes('isOwnerAdmin()') && rules.includes('allow delete: if isVerifiedUser() && isValidId(uid) && isOwnerAdmin();'), 'owner-only admin management missing');
+    });
   } finally {
     Date.now = origDateNow;
     if (server) {

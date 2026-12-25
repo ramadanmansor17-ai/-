@@ -29,6 +29,12 @@ export function isValidVaultPayloadShape(vault: AdminVaultPayload | null | undef
   if (!vault.recoveryCodeHashes.every((h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h))) {
     return false;
   }
+  if (new Set(vault.recoveryCodeHashes).size !== vault.recoveryCodeHashes.length) {
+    return false;
+  }
+  if (vault.vaultKeyHex && vault.twoFactorSecretEnc) {
+    return false;
+  }
   if (vault.twoFactorEnabled) {
     if (
       typeof vault.twoFactorSecretEnc !== 'string' ||
@@ -173,12 +179,18 @@ export async function syncAdminVaultWithFirestore(): Promise<VaultSyncOutcome> {
     const cloudHas2faAndLocalDoesNot =
       cloudVault.twoFactorEnabled &&
       (!localVault.twoFactorEnabled || !localVault.twoFactorSecretEnc);
+    const sameOrMissingTimestamps =
+      !Number.isFinite(cloudMs) || !Number.isFinite(localMs) || cloudMs === localMs;
+    const cloudHasMoreRecoveryCodesAtTie =
+      sameOrMissingTimestamps &&
+      cloudVault.recoveryCodeHashes.length > localVault.recoveryCodeHashes.length;
 
     const shouldRestoreCloud =
       cloudValid &&
       (!localValid ||
         (Number.isFinite(cloudMs) && Number.isFinite(localMs) && cloudMs > localMs) ||
-        cloudHas2faAndLocalDoesNot);
+        cloudHas2faAndLocalDoesNot ||
+        cloudHasMoreRecoveryCodesAtTie);
 
     if (shouldRestoreCloud) {
       const idToken = await auth.currentUser.getIdToken();
