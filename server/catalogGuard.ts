@@ -218,6 +218,7 @@ export async function refreshCatalogFromFirestore(force = false): Promise<boolea
             ? d.availableBranches.filter((b): b is string => typeof b === 'string')
             : undefined,
           brand: typeof d.brand === 'string' ? d.brand : undefined,
+          hideFromSearch: Boolean(d.hideFromSearch),
           isActive: Boolean(d.isActive),
           isSpecialOffer: Boolean(d.isSpecialOffer),
           isNew: Boolean(d.isNew),
@@ -384,7 +385,12 @@ export function enforceAuthoritativeAssistantCatalog(
       continue;
     }
 
-    if (!authProd.isActive || hiddenCatIds.has(authProd.categoryId)) {
+    if (
+      !authProd.isActive ||
+      authProd.hideFromSearch ||
+      hiddenCatIds.has(authProd.categoryId) ||
+      !isProductOfferActiveNow(authProd, Date.now())
+    ) {
       continue;
     }
 

@@ -220,12 +220,15 @@ async function seedBaseline(env: RulesTestEnvironment): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  const [emuHost, emuPortRaw] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+  const emuPort = Number(emuPortRaw) || 8080;
+
   const env = await initializeTestEnvironment({
     projectId: DEMO_PROJECT_ID,
     firestore: {
       rules: RULES_TEXT,
-      host: '127.0.0.1',
-      port: 8080,
+      host: emuHost || '127.0.0.1',
+      port: emuPort,
     },
   });
 

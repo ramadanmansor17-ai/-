@@ -129,6 +129,16 @@ export function restoreServerAdminVaultAPI(
   });
 }
 
+export function migrateLegacyServerAdminVaultAPI(
+  ownerIdToken: string,
+  vault: AdminVaultPayload
+): Promise<{ ok: true; twoFactorEnabled: boolean; cleanedVault: AdminVaultPayload | null }> {
+  return apiJson('/api/admin/auth/vault/migrate-legacy', {
+    method: 'POST',
+    body: JSON.stringify({ ownerIdToken, vault }),
+  });
+}
+
 export type LoginStep1Response =
   | { ok: true; requires2FA: true; challengeToken: string }
   | {

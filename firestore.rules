@@ -81,57 +81,23 @@ service cloud.firestore {
       return !(key in data) || data[key] is bool;
     }
 
-    function isValidListStringAt(list, idx, maxLen) {
-      return idx >= list.size() || (list[idx] is string && list[idx].size() >= 1 && list[idx].size() <= maxLen);
-    }
-
-    function isValidStringSlice0to9(list) {
-      return isValidListStringAt(list, 0, 100) &&
-        isValidListStringAt(list, 1, 100) &&
-        isValidListStringAt(list, 2, 100) &&
-        isValidListStringAt(list, 3, 100) &&
-        isValidListStringAt(list, 4, 100) &&
-        isValidListStringAt(list, 5, 100) &&
-        isValidListStringAt(list, 6, 100) &&
-        isValidListStringAt(list, 7, 100) &&
-        isValidListStringAt(list, 8, 100) &&
-        isValidListStringAt(list, 9, 100);
-    }
-
-    function isValidStringSlice10to19(list) {
-      return isValidListStringAt(list, 10, 100) &&
-        isValidListStringAt(list, 11, 100) &&
-        isValidListStringAt(list, 12, 100) &&
-        isValidListStringAt(list, 13, 100) &&
-        isValidListStringAt(list, 14, 100) &&
-        isValidListStringAt(list, 15, 100) &&
-        isValidListStringAt(list, 16, 100) &&
-        isValidListStringAt(list, 17, 100) &&
-        isValidListStringAt(list, 18, 100) &&
-        isValidListStringAt(list, 19, 100);
-    }
-
-    function isValidStringSlice20to29(list) {
-      return isValidListStringAt(list, 20, 100) &&
-        isValidListStringAt(list, 21, 100) &&
-        isValidListStringAt(list, 22, 100) &&
-        isValidListStringAt(list, 23, 100) &&
-        isValidListStringAt(list, 24, 100) &&
-        isValidListStringAt(list, 25, 100) &&
-        isValidListStringAt(list, 26, 100) &&
-        isValidListStringAt(list, 27, 100) &&
-        isValidListStringAt(list, 28, 100) &&
-        isValidListStringAt(list, 29, 100);
+    function isValidStringList(l, maxSize) {
+      let j = l.join('\n');
+      return l is list &&
+        l.size() <= maxSize &&
+        (
+          l.size() == 0 ||
+          (
+            j.size() >= l.size() &&
+            j.size() <= maxSize * 101 &&
+            !j.matches('(?s)(^\\n.*|.*\\n$|.*\\n\\n.*)') &&
+            !j.matches('(?s).*[^\\n]{101,}.*')
+          )
+        );
     }
 
     function isOptionalStringList(data, key, maxSize) {
-      return !(key in data) || (
-        data[key] is list &&
-        data[key].size() <= maxSize &&
-        isValidStringSlice0to9(data[key]) &&
-        (maxSize <= 10 || isValidStringSlice10to19(data[key])) &&
-        (maxSize <= 20 || isValidStringSlice20to29(data[key]))
-      );
+      return !(key in data) || isValidStringList(data[key], maxSize);
     }
 
     function isOptionalDateTimeString(data, key) {
@@ -271,7 +237,7 @@ service cloud.firestore {
     }
 
     function isValidProduct(data, docId) {
-      return data.id is string && data.id == docId && isValidId(data.id) &&
+      return data.id == docId &&
         isSafeImageUrl(data.imageUrl, true) &&
         isOptionalImageRef(data) &&
         isOptionalImageHash(data) &&
@@ -390,8 +356,8 @@ service cloud.firestore {
       allow get: if isValidId(productId) && (isAdmin() || isStoreOpen());
       allow list: if isAdmin() || isStoreOpen();
 
-      allow create: if isVerifiedUser() &&
-        isValidId(productId) &&
+      allow create: if isValidId(productId) &&
+        isAdmin() &&
         incoming().keys().hasAll([
           'id', 'imageUrl', 'name', 'price', 'categoryId',
           'isActive', 'isSpecialOffer', 'isNew', 'sortOrder', 'createdAt', 'updatedAt'
@@ -406,12 +372,10 @@ service cloud.firestore {
           'isNew', 'needsDetails', 'sortOrder', 'createdAt', 'updatedAt'
         ]) &&
         isValidProduct(incoming(), productId) &&
-        isAdmin() &&
         existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
 
-      allow update: if isVerifiedUser() &&
-        isValidId(productId) &&
-        isValidProduct(incoming(), productId) &&
+      allow update: if isValidId(productId) &&
+        isAdmin() &&
         incoming().id == existing().id &&
         (!('createdAt' in existing()) || !(existing().createdAt is string) || incoming().createdAt == existing().createdAt) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -423,7 +387,7 @@ service cloud.firestore {
           'isActive', 'isSpecialOffer',
           'isNew', 'needsDetails', 'sortOrder', 'updatedAt'
         ]) &&
-        isAdmin() &&
+        isValidProduct(incoming(), productId) &&
         existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
 
       allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();

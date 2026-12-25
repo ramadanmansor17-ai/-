@@ -566,19 +566,22 @@ const ENC_ENVELOPE_REGEX = /^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$/;
 export function exportAdminVaultPayload(): AdminVaultPayload | null {
   const creds = readCredentials();
   if (!creds || !SCRYPT_HASH_REGEX.test(creds.passwordHash)) return null;
+  const rawHashes = creds.recoveryCodeHashes ?? [];
+  if (
+    !Array.isArray(rawHashes) ||
+    rawHashes.length > 12 ||
+    !rawHashes.every((h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h)) ||
+    new Set(rawHashes).size !== rawHashes.length
+  ) {
+    // Do not silently strip corrupted or duplicate recovery codes when exporting the vault.
+    return null;
+  }
   const keyMode = getVaultKeyMode();
-  const uniqueRecoveryHashes = Array.from(
-    new Set(
-      (creds.recoveryCodeHashes ?? []).filter(
-        (h) => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h)
-      )
-    )
-  ).slice(0, 12);
   const payload: AdminVaultPayload = {
     version: 1,
     passwordHash: creds.passwordHash,
     twoFactorEnabled: Boolean(creds.twoFactorEnabled),
-    recoveryCodeHashes: uniqueRecoveryHashes,
+    recoveryCodeHashes: [...rawHashes],
     keyMode,
     updatedAtIso: creds.updatedAt || new Date().toISOString(),
   };
@@ -602,6 +605,7 @@ export function restoreAdminVaultFromOwner(
   ok: boolean;
   action?: 'restored' | 'kept_local';
   twoFactorEnabled?: boolean;
+  code?: string;
   error?: string;
 } {
   if (!rawVault || typeof rawVault !== 'object') {
@@ -628,20 +632,47 @@ export function restoreAdminVaultFromOwner(
   if (rawVaultKey && twoFactorSecretEnc) {
     return {
       ok: false,
+      code: 'LEGACY_VAULT_KEY_COLOCATED',
       error: 'مرفوض أمنياً: لا يُسمح بتخزين vaultKeyHex بجانب twoFactorSecretEnc في نفس الخزنة.',
     };
   }
   const vaultKeyHex =
     rawVaultKey && /^[0-9a-fA-F]{64}$/.test(rawVaultKey) ? rawVaultKey : undefined;
-  const recoveryCodeHashes = Array.isArray(v.recoveryCodeHashes)
-    ? Array.from(
-        new Set(
-          v.recoveryCodeHashes.filter(
-            (h): h is string => typeof h === 'string' && SCRYPT_HASH_REGEX.test(h)
-          )
-        )
-      ).slice(0, 12)
-    : [];
+
+  // Strictly validate recoveryCodeHashes: reject missing, non-array, >12, malformed, or duplicate entries
+  // instead of silently stripping them. Empty array [] remains valid for legacy/non-2FA/exhausted vaults.
+  if (!('recoveryCodeHashes' in v) || !Array.isArray(v.recoveryCodeHashes)) {
+    return {
+      ok: false,
+      error: 'مرفوض: حقل رموز الاسترداد (recoveryCodeHashes) مفقود أو غير صالح في الخزنة.',
+    };
+  }
+  if (v.recoveryCodeHashes.length > 12) {
+    return {
+      ok: false,
+      error: 'مرفوض: عدد رموز الاسترداد (recoveryCodeHashes) يتجاوز الحد الأقصى المسموح (12).',
+    };
+  }
+  const recoveryCodeHashes: string[] = [];
+  const seenRecoveryHashes = new Set<string>();
+  for (let i = 0; i < v.recoveryCodeHashes.length; i += 1) {
+    const entry = v.recoveryCodeHashes[i];
+    if (typeof entry !== 'string' || !SCRYPT_HASH_REGEX.test(entry)) {
+      return {
+        ok: false,
+        error: `مرفوض: رمز الاسترداد رقم ${i + 1} في الخزنة غير صالح أو تالف.`,
+      };
+    }
+    if (seenRecoveryHashes.has(entry)) {
+      return {
+        ok: false,
+        error: 'مرفوض: تحتوي الخزنة على رموز استرداد مكررة (recoveryCodeHashes).',
+      };
+    }
+    seenRecoveryHashes.add(entry);
+    recoveryCodeHashes.push(entry);
+  }
+
   const updatedAtIso =
     typeof v.updatedAtIso === 'string' && v.updatedAtIso.length >= 10 && v.updatedAtIso.length <= 64
       ? v.updatedAtIso
@@ -710,6 +741,203 @@ export function restoreAdminVaultFromOwner(
     ok: true,
     action: 'restored',
     twoFactorEnabled: finalTwoFactorEnabled,
+  };
+}
+
+function decryptWithRawKeyHex(payload: string, keyHex: string): string | null {
+  const parts = payload.split(':');
+  if (parts.length !== 3 || !/^[0-9a-fA-F]{64}$/.test(keyHex)) return null;
+  try {
+    const key = Buffer.from(keyHex, 'hex');
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const encrypted = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function migrateLegacyAdminVaultFromOwner(
+  rawVault: unknown,
+  ip: string,
+  actorEmail: string
+): {
+  ok: boolean;
+  twoFactorEnabled?: boolean;
+  cleanedVault?: AdminVaultPayload | null;
+  code?: string;
+  error?: string;
+} {
+  if (!rawVault || typeof rawVault !== 'object') {
+    return { ok: false, error: 'بيانات الخزنة السحابية غير صالحة.' };
+  }
+  const v = rawVault as Record<string, unknown>;
+  const passwordHash = typeof v.passwordHash === 'string' ? v.passwordHash.trim() : '';
+  if (!SCRYPT_HASH_REGEX.test(passwordHash)) {
+    return { ok: false, error: 'بصمة كلمة المرور في الخزنة غير صالحة.' };
+  }
+  const twoFactorEnabled = Boolean(v.twoFactorEnabled);
+  const rawEnc =
+    typeof v.twoFactorSecretEnc === 'string' ? v.twoFactorSecretEnc.trim() : '';
+  if (rawEnc && (rawEnc.length > 1024 || !ENC_ENVELOPE_REGEX.test(rawEnc))) {
+    return {
+      ok: false,
+      error: 'صيغة سر المصادقة الثنائية المشفّر في الخزنة غير صالحة.',
+    };
+  }
+  const twoFactorSecretEnc = rawEnc || undefined;
+  const rawVaultKey =
+    typeof v.vaultKeyHex === 'string' ? v.vaultKeyHex.trim() : '';
+  if (rawVaultKey && !/^[0-9a-fA-F]{64}$/.test(rawVaultKey)) {
+    return { ok: false, error: 'صيغة مفتاح الخزنة القديم (vaultKeyHex) غير صالحة.' };
+  }
+  const vaultKeyHex = rawVaultKey || undefined;
+  if (!vaultKeyHex) {
+    return {
+      ok: false,
+      code: 'NOT_LEGACY_COLOCATED',
+      error: 'الخزنة الحالية لا تحتوي على مفتاح قديم يحتاج إلى ترقية.',
+    };
+  }
+
+  // Strictly validate recoveryCodeHashes — never silently strip malformed or duplicate items.
+  if (!('recoveryCodeHashes' in v) || !Array.isArray(v.recoveryCodeHashes)) {
+    return {
+      ok: false,
+      error: 'مرفوض: حقل رموز الاسترداد (recoveryCodeHashes) مفقود أو غير صالح في الخزنة.',
+    };
+  }
+  if (v.recoveryCodeHashes.length > 12) {
+    return {
+      ok: false,
+      error: 'مرفوض: عدد رموز الاسترداد (recoveryCodeHashes) يتجاوز الحد الأقصى المسموح (12).',
+    };
+  }
+  const recoveryCodeHashes: string[] = [];
+  const seenRecoveryHashes = new Set<string>();
+  for (let i = 0; i < v.recoveryCodeHashes.length; i += 1) {
+    const entry = v.recoveryCodeHashes[i];
+    if (typeof entry !== 'string' || !SCRYPT_HASH_REGEX.test(entry)) {
+      return {
+        ok: false,
+        error: `مرفوض: رمز الاسترداد رقم ${i + 1} في الخزنة غير صالح أو تالف.`,
+      };
+    }
+    if (seenRecoveryHashes.has(entry)) {
+      return {
+        ok: false,
+        error: 'مرفوض: تحتوي الخزنة على رموز استرداد مكررة (recoveryCodeHashes).',
+      };
+    }
+    seenRecoveryHashes.add(entry);
+    recoveryCodeHashes.push(entry);
+  }
+
+  const incomingUpdatedAtIso =
+    typeof v.updatedAtIso === 'string' && v.updatedAtIso.length >= 10 && v.updatedAtIso.length <= 64
+      ? v.updatedAtIso
+      : new Date().toISOString();
+
+  if (twoFactorEnabled && !twoFactorSecretEnc) {
+    return {
+      ok: false,
+      error: 'بيانات الخزنة غير مكتملة: تم تفعيل 2FA بدون سر تشفير صالح.',
+    };
+  }
+
+  const existing = readCredentials();
+  if (existing) {
+    const existingMs = Date.parse(existing.updatedAt || '');
+    const incomingMs = Date.parse(incomingUpdatedAtIso);
+    if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && existingMs > incomingMs) {
+      return {
+        ok: false,
+        code: 'LOCAL_CREDENTIALS_NEWER',
+        error: 'توجد بيانات إدارة محلية أحدث من الخزنة السحابية القديمة؛ تم إيقاف الترحيل لحماية البيانات.',
+      };
+    }
+  }
+
+  let finalTwoFactorEnabled = twoFactorEnabled;
+  let finalTwoFactorSecretEnc = twoFactorSecretEnc;
+  let finalUpdatedAtIso = incomingUpdatedAtIso;
+
+  if (twoFactorEnabled && twoFactorSecretEnc) {
+    const decryptedWithActive = (() => {
+      try {
+        return decryptAtRest(twoFactorSecretEnc);
+      } catch {
+        return null;
+      }
+    })();
+
+    if (!decryptedWithActive) {
+      // Verify legacy key decrypts the envelope in memory BEFORE persisting anything
+      const decryptedWithLegacy = decryptWithRawKeyHex(twoFactorSecretEnc, vaultKeyHex);
+      if (!decryptedWithLegacy) {
+        return {
+          ok: false,
+          code: 'TWO_FACTOR_DECRYPT_FAILED',
+          error: 'تعذّر فك تشفير سر المصادقة الثنائية (2FA) باستخدام مفتاح الخزنة القديم.',
+        };
+      }
+
+      if (hasEnvMasterSecret()) {
+        // Re-encrypt under ADMIN_SESSION_SECRET in memory without ever writing vaultKeyHex to disk
+        finalTwoFactorSecretEnc = encryptAtRest(decryptedWithLegacy);
+        finalUpdatedAtIso = new Date().toISOString();
+      } else if (process.env.NODE_ENV !== 'production') {
+        // Move legacy key to local 0o600 .security/master.key (separate from Firestore)
+        saveVaultMasterKeyHex(vaultKeyHex);
+        if (!decryptAtRest(twoFactorSecretEnc)) {
+          return {
+            ok: false,
+            code: 'TWO_FACTOR_DECRYPT_FAILED',
+            error: 'تعذّر التحقق من فك تشفير سر المصادقة الثنائية (2FA) بعد فصل المفتاح محلياً.',
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          code: 'TWO_FACTOR_DECRYPT_FAILED',
+          error: 'يرجى ضبط المتغير السري ADMIN_SESSION_SECRET في إعدادات البيئة قبل ترقية الخزنة القديمة في وضع الإنتاج.',
+        };
+      }
+    }
+  } else {
+    finalTwoFactorEnabled = false;
+    finalTwoFactorSecretEnc = undefined;
+  }
+
+  const nextCreds: StoredCredentials = {
+    version: 1,
+    passwordHash,
+    twoFactorEnabled: finalTwoFactorEnabled,
+    ...(finalTwoFactorSecretEnc ? { twoFactorSecretEnc: finalTwoFactorSecretEnc } : {}),
+    recoveryCodeHashes,
+    updatedAt: finalUpdatedAtIso,
+  };
+  writeCredentials(nextCreds);
+
+  const cleanedVault = exportAdminVaultPayload();
+  appendSecurityLog({
+    category: 'auth',
+    action: 'admin_vault_legacy_migrated',
+    actor: actorEmail,
+    ip,
+    severity: 'critical',
+    details: hasEnvMasterSecret()
+      ? 'تمت ترقية الخزنة القديمة وإعادة تشفير 2FA باستخدام ADMIN_SESSION_SECRET تمهيداً لحذف vaultKeyHex من السحابة.'
+      : 'تمت ترقية الخزنة القديمة وفصل مفتاح التشفير إلى .security/master.key تمهيداً لحذف vaultKeyHex من السحابة.',
+  });
+
+  return {
+    ok: true,
+    twoFactorEnabled: finalTwoFactorEnabled,
+    cleanedVault,
   };
 }
 

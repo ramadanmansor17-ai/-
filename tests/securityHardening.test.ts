@@ -850,8 +850,8 @@ async function main() {
       );
       assert.equal(badIncomplete.ok, false);
 
-      // Duplicate recoveryCodeHashes deduplicated on valid restore
-      const deduped = securityStore.restoreAdminVaultFromOwner(
+      // Duplicate recoveryCodeHashes MUST be strictly rejected (never silently stripped/deduped)
+      const dupRejected = securityStore.restoreAdminVaultFromOwner(
         {
           version: 1,
           passwordHash: hashPwd,
@@ -863,7 +863,22 @@ async function main() {
         '10.0.3.1',
         'owner@example.test'
       );
-      assert.equal(deduped.ok, true);
+      assert.equal(dupRejected.ok, false);
+
+      // Valid non-duplicate recoveryCodeHashes restores cleanly
+      const validRestore = securityStore.restoreAdminVaultFromOwner(
+        {
+          version: 1,
+          passwordHash: hashPwd,
+          twoFactorEnabled: false,
+          recoveryCodeHashes: [hashRecA],
+          keyMode: 'env',
+          updatedAtIso: futureIso,
+        },
+        '10.0.3.1',
+        'owner@example.test'
+      );
+      assert.equal(validRestore.ok, true);
       const exported = securityStore.exportAdminVaultPayload();
       assert.ok(exported);
       assert.equal(exported!.recoveryCodeHashes.length, 1);
@@ -943,14 +958,14 @@ async function main() {
       assert.equal(utcKey, new Date().toISOString().slice(0, 10));
     });
 
-    // T29: STATIC_RULE_CHECK (NOT Emulator execution) verifying all 18 gap guards exist in firestore.rules
-    await runTest('T29', 'STATIC_RULE_CHECK: وجود جميع ضوابط الثغرات الـ18 في نص firestore.rules (لا يعوّض Emulator)', () => {
+    // T29: STATIC_RULE_CHECK (paired with real Emulator runs in npm run test:rules & firestoreRulesSecurityAudit)
+    await runTest('T29', 'STATIC_RULE_CHECK: وجود ضوابط الثغرات في نص firestore.rules (ومنفّذة أيضاً على Emulator)', () => {
       const rules = fs.readFileSync(path.join(origCwd, 'firestore.rules'), 'utf8');
       assert.ok(rules.includes('isLeapYear(int(dateKey[0:4]))'), 'leap-year check missing');
       assert.ok(rules.includes('isCurrentUtcDateKey(dateKey)'), 'UTC date check missing');
       assert.ok(rules.includes('list.toSet().size() == list.size()'), 'unique recovery hash check missing');
       assert.ok(rules.includes('isValidRecoveryHashAt(list, 11)'), 'full recovery hash list check missing');
-      assert.ok(rules.includes('isValidStringSlice20to29'), 'full string list check missing');
+      assert.ok(rules.includes('function isValidStringList(l, maxSize)'), 'compact string list check missing');
       assert.ok(rules.includes("incoming().count <= 100000000"), 'dailyVisits/productSearches cap missing');
       assert.ok(rules.includes('isValidChannelCounter(incoming().textCount)'), 'searchStats update cap missing');
       assert.ok(rules.includes('exists(/databases/$(database)/documents/products/$(productId))'), 'productSearches exists check missing');
@@ -958,6 +973,475 @@ async function main() {
       assert.ok(rules.includes("!(('vaultKeyHex' in data) && ('twoFactorSecretEnc' in data))"), 'vaultKeyHex co-location guard missing');
       assert.ok(rules.includes('^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$'), 'twoFactorSecretEnc envelope check missing');
       assert.ok(rules.includes('isOwnerAdmin()') && rules.includes('allow delete: if isVerifiedUser() && isValidId(uid) && isOwnerAdmin();'), 'owner-only admin management missing');
+    });
+
+    // T30: Concurrent HTTP TOTP replay — strictly 1 of 5 simultaneous requests succeeds
+    await runTest('T30', 'منع إعادة استخدام رمز TOTP عند إرسال 5 طلبات HTTP متزامنة (ينجح طلب واحد فقط)', async () => {
+      const freshTime = origDateNow() + 60_000;
+      Date.now = () => freshTime;
+      try {
+        const credsPath = path.join(tmpDir, '.security', 'admin-credentials.json');
+        const credsObj = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        assert.equal(credsObj.twoFactorEnabled, true, '2FA should be enabled from prior test');
+        // Enable fresh predictable 2FA secret for deterministic TOTP generation
+        const begin = await securityStore.beginTwoFactorSetup('10.0.4.1');
+        assert.equal(begin.ok, true);
+        const secret = begin.manualKey!;
+        const setupSess = securityStore.createAdminSession('10.0.4.1', TEST_UA, false);
+        const setupCode = totp.generateTotpCode(secret, freshTime);
+        const confirmed = securityStore.confirmTwoFactorSetup(setupCode, '10.0.4.1', setupSess.session.id);
+        assert.equal(confirmed.ok, true);
+
+        // Move to next 30s TOTP step and issue challenge token via HTTP login
+        const loginTime = freshTime + 35_000;
+        Date.now = () => loginTime;
+        const loginRes = await fetch(`${baseUrl}/api/admin/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: sameOrigin, 'User-Agent': TEST_UA },
+          body: JSON.stringify({ password: NEW_PASSWORD }),
+        });
+        assert.equal(loginRes.status, 200);
+        const loginJson = (await loginRes.json()) as { requires2FA?: boolean; challengeToken?: string };
+        assert.equal(loginJson.requires2FA, true);
+        assert.ok(loginJson.challengeToken);
+
+        const otpCode = totp.generateTotpCode(secret, loginTime);
+        const responses = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            fetch(`${baseUrl}/api/admin/auth/verify-2fa`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Origin: sameOrigin, 'User-Agent': TEST_UA },
+              body: JSON.stringify({ challengeToken: loginJson.challengeToken, code: otpCode }),
+            })
+          )
+        );
+        const statuses = responses.map((r) => r.status);
+        const okCount = statuses.filter((s) => s === 200).length;
+        const failCount = statuses.filter((s) => s === 401).length;
+        assert.equal(okCount, 1, `expected strictly 1 success, got statuses=${JSON.stringify(statuses)}`);
+        assert.equal(failCount, 4, `expected strictly 4 rejections, got statuses=${JSON.stringify(statuses)}`);
+      } finally {
+        Date.now = origDateNow;
+      }
+    });
+
+    // T31: Concurrent HTTP recovery code replay — strictly 1 of 5 succeeds & decrements count by exactly 1
+    await runTest('T31', 'منع إعادة استخدام رمز الاسترداد عند إرسال 5 طلبات HTTP متزامنة', async () => {
+      const t = origDateNow() + 180_000;
+      Date.now = () => t;
+      try {
+        const begin = await securityStore.beginTwoFactorSetup('10.0.4.2');
+        assert.equal(begin.ok, true);
+        const setupSess = securityStore.createAdminSession('10.0.4.2', TEST_UA, false);
+        const setupCode = totp.generateTotpCode(begin.manualKey!, t);
+        const confirmed = securityStore.confirmTwoFactorSetup(setupCode, '10.0.4.2', setupSess.session.id);
+        assert.equal(confirmed.ok, true);
+        const rc = confirmed.recoveryCodes![0];
+        const initialCount = confirmed.recoveryCodes!.length;
+
+        const loginTime = t + 35_000;
+        Date.now = () => loginTime;
+        const loginRes = await fetch(`${baseUrl}/api/admin/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: sameOrigin, 'User-Agent': TEST_UA },
+          body: JSON.stringify({ password: NEW_PASSWORD }),
+        });
+        assert.equal(loginRes.status, 200);
+        const loginJson = (await loginRes.json()) as { challengeToken?: string };
+        assert.ok(loginJson.challengeToken);
+
+        const responses = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            fetch(`${baseUrl}/api/admin/auth/verify-2fa`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Origin: sameOrigin, 'User-Agent': TEST_UA },
+              body: JSON.stringify({ challengeToken: loginJson.challengeToken, code: rc }),
+            })
+          )
+        );
+        const statuses = responses.map((r) => r.status);
+        assert.equal(statuses.filter((s) => s === 200).length, 1, `expected 1 success, got ${JSON.stringify(statuses)}`);
+        assert.equal(statuses.filter((s) => s === 401).length, 4, `expected 4 failures, got ${JSON.stringify(statuses)}`);
+        const afterVault = securityStore.exportAdminVaultPayload();
+        assert.ok(afterVault);
+        assert.equal(afterVault.recoveryCodeHashes.length, initialCount - 1);
+      } finally {
+        Date.now = origDateNow;
+      }
+    });
+
+    // T32: restoreAdminVaultFromOwner strictly rejects missing/invalid/duplicate/>12 recoveryCodeHashes without mutating local creds
+    await runTest('T32', 'رفض restoreAdminVaultFromOwner لأي خزنة تحوي recoveryCodeHashes ناقصة أو تالفة أو مكررة أو >12 وقبول [] القديمة', () => {
+      const before = securityStore.exportAdminVaultPayload();
+      assert.ok(before && before.recoveryCodeHashes.length >= 1);
+      const validHash = before.recoveryCodeHashes[0];
+      const validHash2 = before.recoveryCodeHashes[1];
+      const futureIso = '2099-01-01T00:00:00.000Z';
+
+      const base = {
+        version: 1,
+        passwordHash: before.passwordHash,
+        twoFactorEnabled: false,
+        keyMode: 'env',
+        updatedAtIso: futureIso,
+      };
+
+      const badCases: Array<[string, Record<string, unknown>]> = [
+        ['missing', { ...base }],
+        ['non-array', { ...base, recoveryCodeHashes: 'not-an-array' }],
+        ['non-string item', { ...base, recoveryCodeHashes: [validHash, 123] }],
+        ['malformed item', { ...base, recoveryCodeHashes: [validHash, 'scrypt:bad'] }],
+        ['empty string item', { ...base, recoveryCodeHashes: [''] }],
+        ['duplicate items', { ...base, recoveryCodeHashes: [validHash, validHash] }],
+        [
+          'more than 12',
+          {
+            ...base,
+            recoveryCodeHashes: Array.from({ length: 13 }, (_, i) =>
+              `scrypt:${(i + 1).toString(16).padStart(64, '0')}:${(i + 1).toString(16).padStart(128, '0')}`
+            ),
+          },
+        ],
+      ];
+
+      for (const [label, payload] of badCases) {
+        const res = securityStore.restoreAdminVaultFromOwner(payload, '10.0.4.3', 'ramadanmansor17@gmail.com');
+        assert.equal(res.ok, false, `expected rejection for ${label}`);
+        const after = securityStore.exportAdminVaultPayload();
+        assert.equal(after?.updatedAtIso, before.updatedAtIso, `local vault must remain unchanged after ${label}`);
+      }
+
+      // Valid non-duplicate subset should still validate shape cleanly (test without overwriting by using older timestamp)
+      const keepLocal = securityStore.restoreAdminVaultFromOwner(
+        { ...base, recoveryCodeHashes: [validHash, validHash2], updatedAtIso: '2020-01-01T00:00:00.000Z' },
+        '10.0.4.3',
+        'ramadanmansor17@gmail.com'
+      );
+      assert.equal(keepLocal.ok, true);
+      assert.equal(keepLocal.action, 'kept_local');
+
+      // Valid legacy empty array [] is accepted cleanly
+      const legacyEmpty = securityStore.restoreAdminVaultFromOwner(
+        { ...base, recoveryCodeHashes: [], updatedAtIso: '2020-01-01T00:00:00.000Z' },
+        '10.0.4.3',
+        'ramadanmansor17@gmail.com'
+      );
+      assert.equal(legacyEmpty.ok, true);
+      assert.equal(legacyEmpty.action, 'kept_local');
+    });
+
+    // T33: exportAdminVaultPayload refuses to silently strip corrupted recoveryCodeHashes, and isValidVaultPayloadShape rejects them
+    await runTest('T33', 'رفض exportAdminVaultPayload وisValidVaultPayloadShape للبصمات التالفة أو المكررة أو المتجاورة مع vaultKeyHex', () => {
+      const credsFile = path.join(tmpDir, '.security', 'admin-credentials.json');
+      const backupRaw = fs.readFileSync(credsFile, 'utf8');
+      try {
+        const parsed = JSON.parse(backupRaw);
+        const h1 = parsed.recoveryCodeHashes[0];
+        assert.equal(vaultSync.isValidVaultPayloadShape({
+          version: 1,
+          passwordHash: parsed.passwordHash,
+          twoFactorEnabled: false,
+          recoveryCodeHashes: [h1, h1],
+          keyMode: 'env',
+          updatedAtIso: new Date().toISOString(),
+        }), false);
+        assert.equal(vaultSync.isValidVaultPayloadShape({
+          version: 1,
+          passwordHash: parsed.passwordHash,
+          twoFactorEnabled: false,
+          twoFactorSecretEnc: parsed.twoFactorSecretEnc,
+          vaultKeyHex: 'a'.repeat(64),
+          recoveryCodeHashes: [h1],
+          keyMode: 'vault',
+          updatedAtIso: new Date().toISOString(),
+        }), false);
+
+        parsed.recoveryCodeHashes = [h1, 'CORRUPT_ENTRY'];
+        fs.writeFileSync(credsFile, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+        assert.equal(securityStore.exportAdminVaultPayload(), null, 'export must return null rather than silently stripping corrupt entry');
+      } finally {
+        fs.writeFileSync(credsFile, backupRaw, { mode: 0o600 });
+      }
+    });
+
+    // T34: All 2FA disable, recovery-code, Google-owner recovery, and password-change paths revoke old active sessions
+    await runTest('T34', 'إبطال الجلسات القديمة فعلياً في مسارات disableTwoFactor وrecover(code/google) وchangeAdminPassword', async () => {
+      const t0 = origDateNow() + 300_000;
+      Date.now = () => t0;
+      const origFetch = globalThis.fetch;
+      try {
+        const begin = await securityStore.beginTwoFactorSetup('10.0.4.4');
+        assert.equal(begin.ok, true);
+        const secret = begin.manualKey!;
+        const sInit = securityStore.createAdminSession('10.0.4.4', TEST_UA, false);
+        const confirm = securityStore.confirmTwoFactorSetup(totp.generateTotpCode(secret, t0), '10.0.4.4', sInit.session.id);
+        assert.equal(confirm.ok, true);
+        const rc = confirm.recoveryCodes![0];
+
+        // 1) changeAdminPassword invalidates old session and rotates token
+        const t1 = t0 + 35_000;
+        Date.now = () => t1;
+        const oldSess1 = securityStore.createAdminSession('10.0.4.4', TEST_UA, true);
+        const chg = securityStore.changeAdminPassword({
+          currentPassword: NEW_PASSWORD,
+          newPassword: STRONG_PASSWORD,
+          totpCode: totp.generateTotpCode(secret, t1),
+          currentSessionId: oldSess1.session.id,
+          userAgent: TEST_UA,
+          ip: '10.0.4.4',
+        });
+        assert.equal(chg.ok, true);
+        assert.equal(securityStore.verifySessionBearerToken(`Bearer ${oldSess1.token}`, TEST_UA).valid, false, 'old session must be revoked after password change');
+        assert.equal(securityStore.verifySessionBearerToken(`Bearer ${chg.sessionToken!}`, TEST_UA).valid, true, 'rotated session must be valid');
+
+        // 2) disableTwoFactor invalidates all sessions
+        const t2 = t1 + 35_000;
+        Date.now = () => t2;
+        const oldSess2 = securityStore.createAdminSession('10.0.4.4', TEST_UA, true);
+        const dis = securityStore.disableTwoFactor(STRONG_PASSWORD, totp.generateTotpCode(secret, t2), '10.0.4.4');
+        assert.equal(dis.ok, true);
+        assert.equal(securityStore.verifySessionBearerToken(`Bearer ${oldSess2.token}`, TEST_UA).valid, false, 'session must be revoked after disableTwoFactor');
+
+        // Re-enable 2FA to grab fresh recovery code for path 3
+        const t3 = t2 + 35_000;
+        Date.now = () => t3;
+        const begin2 = await securityStore.beginTwoFactorSetup('10.0.4.4');
+        const sInit2 = securityStore.createAdminSession('10.0.4.4', TEST_UA, false);
+        const confirm2 = securityStore.confirmTwoFactorSetup(totp.generateTotpCode(begin2.manualKey!, t3), '10.0.4.4', sInit2.session.id);
+        assert.equal(confirm2.ok, true);
+        const rc2 = confirm2.recoveryCodes![0];
+
+        // 3) recoverAdminWithRecoveryCode invalidates all sessions
+        const oldSess3 = securityStore.createAdminSession('10.0.4.4', TEST_UA, true);
+        const recCode = securityStore.recoverAdminWithRecoveryCode({
+          recoveryCode: rc2,
+          newPassword: NEW_PASSWORD,
+          ip: '10.0.4.4',
+        });
+        assert.equal(recCode.ok, true);
+        assert.equal(securityStore.verifySessionBearerToken(`Bearer ${oldSess3.token}`, TEST_UA).valid, false, 'session must be revoked after recovery-code reset');
+
+        // 4) recoverAdminWithFirebaseOwnerIdToken (mocked lookup) invalidates all sessions
+        const oldSess4 = securityStore.createAdminSession('10.0.4.4', TEST_UA, true);
+        globalThis.fetch = (async () =>
+          new Response(
+            JSON.stringify({ users: [{ email: 'ramadanmansor17@gmail.com', emailVerified: true }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )) as typeof fetch;
+        const recGoogle = await securityStore.recoverAdminWithFirebaseOwnerIdToken({
+          idToken: 'mock-valid-owner-token',
+          firebaseApiKey: 'mock-key',
+          ownerEmail: 'ramadanmansor17@gmail.com',
+          newPassword: STRONG_PASSWORD,
+          ip: '10.0.4.4',
+        });
+        assert.equal(recGoogle.ok, true);
+        assert.equal(securityStore.verifySessionBearerToken(`Bearer ${oldSess4.token}`, TEST_UA).valid, false, 'session must be revoked after Google owner recovery');
+        assert.ok(rc, 'initial recovery code verified');
+      } finally {
+        globalThis.fetch = origFetch;
+        Date.now = origDateNow;
+      }
+    });
+
+    // T35: enforceAuthoritativeAssistantCatalog blocks fake, hidden-category, inactive, hideFromSearch, and expired-offer products
+    await runTest('T35', 'منع وصول المنتجات الوهمية أو المخفية أو غير النشطة أو المنتهية عروضها إلى Gemini في catalogGuard', () => {
+      catalogGuard.applyAdminCatalogSnapshot({
+        categories: [
+          { id: 'cat-oil', name: 'الزيوت والتموين', isHidden: false, createdAt: '2026-01-01' },
+          { id: 'cat-hidden', name: 'قسم مخفي', isHidden: true, createdAt: '2026-01-01' },
+        ],
+        products: [
+          {
+            id: 'prod-ok', name: 'زيت أصلي', price: 9.25, oldPrice: 11, categoryId: 'cat-oil',
+            imageUrl: '', isActive: true, isSpecialOffer: true, isNew: false, sortOrder: 1,
+            createdAt: '2026-01-01', updatedAt: '2026-01-01',
+          },
+          {
+            id: 'prod-inactive', name: 'معطل', price: 1, categoryId: 'cat-oil',
+            imageUrl: '', isActive: false, isSpecialOffer: false, isNew: false, sortOrder: 2,
+            createdAt: '2026-01-01', updatedAt: '2026-01-01',
+          },
+          {
+            id: 'prod-hidden-cat', name: 'بقسم مخفي', price: 2, categoryId: 'cat-hidden',
+            imageUrl: '', isActive: true, isSpecialOffer: false, isNew: false, sortOrder: 3,
+            createdAt: '2026-01-01', updatedAt: '2026-01-01',
+          },
+          {
+            id: 'prod-hidden-search', name: 'مخفي من البحث', price: 3, categoryId: 'cat-oil',
+            imageUrl: '', hideFromSearch: true, isActive: true, isSpecialOffer: false, isNew: false, sortOrder: 4,
+            createdAt: '2026-01-01', updatedAt: '2026-01-01',
+          },
+          {
+            id: 'prod-expired', name: 'عرض منتهي', price: 4, categoryId: 'cat-oil',
+            imageUrl: '', offerEndDate: '2020-01-01', isActive: true, isSpecialOffer: true, isNew: false, sortOrder: 5,
+            createdAt: '2026-01-01', updatedAt: '2026-01-01',
+          },
+        ],
+      });
+
+      const res = catalogGuard.enforceAuthoritativeAssistantCatalog([
+        { id: 'prod-ok', name: 'زيت مزور', price: 0.01, category: 'وهمي' },
+        { id: 'prod-ok', name: 'مكرر', price: 9.25, category: 'الزيوت والتموين' },
+        { id: 'prod-fake-999', name: 'وهمي', price: 0.1, category: 'وهمي' },
+        { id: 'prod-inactive', name: 'معطل', price: 1, category: 'الزيوت والتموين' },
+        { id: 'prod-hidden-cat', name: 'بقسم مخفي', price: 2, category: 'قسم مخفي' },
+        { id: 'prod-hidden-search', name: 'مخفي من البحث', price: 3, category: 'الزيوت والتموين' },
+        { id: 'prod-expired', name: 'عرض منتهي', price: 4, category: 'الزيوت والتموين' },
+      ], '10.0.4.5');
+
+      assert.equal(res.items.length, 1);
+      assert.equal(res.items[0].id, 'prod-ok');
+      assert.equal(res.items[0].name, 'زيت أصلي');
+      assert.equal(res.items[0].price, 9.25);
+      assert.equal(res.items[0].category, 'الزيوت والتموين');
+      assert.equal(res.droppedFakeCount, 1);
+      assert.equal(res.tamperingDetected, true);
+    });
+
+    // T36: Production ADMIN_SESSION_SECRET readiness check
+    await runTest('T36', 'فحص جاهزية ADMIN_SESSION_SECRET في بيئة الإنتاج وغياب REDIS_URL (وضع العقدة الواحدة)', () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevSec = process.env.ADMIN_SESSION_SECRET;
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.ADMIN_SESSION_SECRET;
+        assert.equal(securityStore.isAdminSessionSecretReady(), false);
+        process.env.ADMIN_SESSION_SECRET = 'short';
+        assert.equal(securityStore.isAdminSessionSecretReady(), false);
+        process.env.ADMIN_SESSION_SECRET = 'ProdSecret_EmranMall_2026_9876543210_FixedAndStrong';
+        assert.equal(securityStore.isAdminSessionSecretReady(), true);
+        // Document current runtime state honestly: Redis is NOT configured in this environment
+        assert.equal(Boolean(process.env.REDIS_URL?.trim()), false);
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevSec === undefined) delete process.env.ADMIN_SESSION_SECRET;
+        else process.env.ADMIN_SESSION_SECRET = prevSec;
+      }
+    });
+
+    // T37: One-time legacy vault migration separates vaultKeyHex out of Firestore cleanly while keeping strict restore rejection intact
+    await runTest('T37', 'ترقية الخزنة القديمة تفصل vaultKeyHex إلى ملف 0600 أو تعيد التشفير بـ ADMIN_SESSION_SECRET مع إبقاء رفض الاستعادة العادية', async () => {
+      const cryptoMod = await import('crypto');
+      const legacyKeyBuf = cryptoMod.randomBytes(32);
+      const legacyKeyHex = legacyKeyBuf.toString('hex');
+      const rawTotpSecret = 'JBSWY3DPEHPK3PXP';
+      const iv = cryptoMod.randomBytes(12);
+      const cipher = cryptoMod.createCipheriv('aes-256-gcm', legacyKeyBuf, iv);
+      const encrypted = Buffer.concat([cipher.update(rawTotpSecret, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const legacyEnc = `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+
+      const hashPwd = securityStore.hashSecretScrypt(STRONG_PASSWORD);
+      const hashRecA = securityStore.hashSecretScrypt('LegacyRec-1111-2222');
+      const futureIso = '2099-06-01T00:00:00.000Z';
+
+      const legacyVault = {
+        version: 1,
+        passwordHash: hashPwd,
+        twoFactorEnabled: true,
+        twoFactorSecretEnc: legacyEnc,
+        vaultKeyHex: legacyKeyHex,
+        recoveryCodeHashes: [hashRecA],
+        keyMode: 'vault',
+        updatedAtIso: futureIso,
+      };
+
+      // Normal restore MUST keep rejecting co-located vaultKeyHex + twoFactorSecretEnc
+      const rejectedNormal = securityStore.restoreAdminVaultFromOwner(legacyVault, '10.0.5.1', 'owner@example.test');
+      assert.equal(rejectedNormal.ok, false);
+      assert.equal(rejectedNormal.code, 'LEGACY_VAULT_KEY_COLOCATED');
+
+      // Migration MUST reject corrupt/duplicate recoveryCodeHashes
+      const badRecMigration = securityStore.migrateLegacyAdminVaultFromOwner(
+        { ...legacyVault, recoveryCodeHashes: [hashRecA, hashRecA] },
+        '10.0.5.1',
+        'owner@example.test'
+      );
+      assert.equal(badRecMigration.ok, false);
+
+      // Migration MUST refuse downgrading newer local credentials
+      const downgradeAttempt = securityStore.migrateLegacyAdminVaultFromOwner(
+        { ...legacyVault, updatedAtIso: '2020-01-01T00:00:00.000Z' },
+        '10.0.5.1',
+        'owner@example.test'
+      );
+      assert.equal(downgradeAttempt.ok, false);
+      assert.equal(downgradeAttempt.code, 'LOCAL_CREDENTIALS_NEWER');
+
+      // Migration MUST reject wrong vaultKeyHex without overwriting credentials
+      const wrongKeyMigration = securityStore.migrateLegacyAdminVaultFromOwner(
+        { ...legacyVault, vaultKeyHex: 'a'.repeat(64) },
+        '10.0.5.1',
+        'owner@example.test'
+      );
+      assert.equal(wrongKeyMigration.ok, false);
+      assert.equal(wrongKeyMigration.code, 'TWO_FACTOR_DECRYPT_FAILED');
+
+      const prevEnv = process.env.NODE_ENV;
+      const prevSec = process.env.ADMIN_SESSION_SECRET;
+      const masterKeyPath = path.join(tmpDir, '.security', 'master.key');
+
+      try {
+        // Case A: Vault mode (no ADMIN_SESSION_SECRET in dev) -> writes 0600 master.key, strips vaultKeyHex from cleanedVault
+        process.env.NODE_ENV = 'development';
+        delete process.env.ADMIN_SESSION_SECRET;
+        if (fs.existsSync(masterKeyPath)) fs.unlinkSync(masterKeyPath);
+
+        const migratedDev = securityStore.migrateLegacyAdminVaultFromOwner(
+          legacyVault,
+          '10.0.5.1',
+          'owner@example.test'
+        );
+        assert.equal(migratedDev.ok, true, `migratedDev failed: ${migratedDev.code || ''} ${migratedDev.error || ''}`);
+        assert.equal(migratedDev.twoFactorEnabled, true, 'migratedDev.twoFactorEnabled');
+        assert.ok(migratedDev.cleanedVault, 'migratedDev.cleanedVault');
+        assert.equal('vaultKeyHex' in migratedDev.cleanedVault!, false, 'cleanedVault must not contain vaultKeyHex');
+        assert.equal(migratedDev.cleanedVault!.keyMode, 'vault', 'cleanedVault.keyMode dev');
+        assert.equal(fs.readFileSync(masterKeyPath, 'utf8').trim(), legacyKeyHex, 'master.key content');
+        assert.equal(fs.statSync(masterKeyPath).mode & 0o777, 0o600, 'master.key mode');
+
+        // Verify login + real TOTP code succeeds immediately after migration (use fresh step past earlier replay tests)
+        const freshMs = origDateNow() + 600_000;
+        Date.now = () => freshMs;
+        try {
+          const step1 = securityStore.loginAdminStep1({ password: STRONG_PASSWORD, ip: '10.0.5.2', userAgent: TEST_UA });
+          assert.equal(step1.ok, true, `step1 failed: ${step1.ok ? '' : step1.error}`);
+          assert.equal(step1.ok && step1.requires2FA, true, 'step1.requires2FA');
+          if (step1.ok && step1.requires2FA) {
+            const validCode = totp.generateTotpCode(rawTotpSecret, freshMs);
+            const step2 = securityStore.verifyAdminTwoFactorStep({
+              challengeToken: step1.challengeToken,
+              code: validCode,
+              ip: '10.0.5.2',
+              userAgent: TEST_UA,
+            });
+            assert.equal(step2.ok, true, `step2 failed: ${step2.ok ? '' : step2.error}`);
+          }
+        } finally {
+          Date.now = origDateNow;
+        }
+
+        // Case B: Env mode (ADMIN_SESSION_SECRET configured) -> re-encrypts in memory without touching master.key
+        if (fs.existsSync(masterKeyPath)) fs.unlinkSync(masterKeyPath);
+        process.env.ADMIN_SESSION_SECRET = 'ProdSecret_EmranMall_2026_9876543210_FixedAndStrong';
+        const migratedEnv = securityStore.migrateLegacyAdminVaultFromOwner(
+          { ...legacyVault, updatedAtIso: '2099-06-02T00:00:00.000Z' },
+          '10.0.5.3',
+          'owner@example.test'
+        );
+        assert.equal(migratedEnv.ok, true, `migratedEnv failed: ${migratedEnv.code || ''} ${migratedEnv.error || ''}`);
+        assert.equal(migratedEnv.twoFactorEnabled, true, 'migratedEnv.twoFactorEnabled');
+        assert.ok(migratedEnv.cleanedVault, 'migratedEnv.cleanedVault');
+        assert.equal(migratedEnv.cleanedVault!.keyMode, 'env', 'cleanedVault.keyMode env');
+        assert.equal('vaultKeyHex' in migratedEnv.cleanedVault!, false, 'env cleanedVault must not contain vaultKeyHex');
+        assert.notEqual(migratedEnv.cleanedVault!.twoFactorSecretEnc, legacyEnc, 'env re-encryption must rotate envelope');
+        assert.equal(fs.existsSync(masterKeyPath), false, 'env mode must not write master.key');
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevSec === undefined) delete process.env.ADMIN_SESSION_SECRET;
+        else process.env.ADMIN_SESSION_SECRET = prevSec;
+      }
     });
   } finally {
     Date.now = origDateNow;

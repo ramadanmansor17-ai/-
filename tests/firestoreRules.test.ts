@@ -241,6 +241,21 @@ async function seedAllCollections(
       updatedAt: now,
     });
 
+    await setDoc(doc(db, 'products', 'prod-2'), {
+      id: 'prod-2',
+      imageUrl: '',
+      fallbackKind: 'pantry',
+      name: 'زيت زيتون',
+      price: 8.5,
+      categoryId: 'cat-1',
+      isActive: true,
+      isSpecialOffer: false,
+      isNew: false,
+      sortOrder: 101,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: now,
+    });
+
     await setDoc(doc(db, 'productImages', 'prod-1'), {
       imageBase64: VALID_BASE64,
       imageHash: VALID_HASH,
@@ -314,12 +329,15 @@ async function main(): Promise<void> {
   const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
   const rules = readFileSync(rulesPath, 'utf8');
 
+  const [emuHost, emuPortRaw] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+  const emuPort = Number(emuPortRaw) || 8080;
+
   const testEnv = await initializeTestEnvironment({
     projectId: DEMO_PROJECT_ID,
     firestore: {
       rules,
-      host: '127.0.0.1',
-      port: 8080,
+      host: emuHost || '127.0.0.1',
+      port: emuPort,
     },
   });
 
@@ -705,6 +723,7 @@ async function main(): Promise<void> {
     });
     await runCase('productSearches', 'validate create count=1, immutable productId, and +1 increment', async () => {
       await assertSucceeds(setDoc(doc(visitorDb, 'productSearches', 'prod-2'), productSearchCreatePayload('prod-2')));
+      await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-does-not-exist'), productSearchCreatePayload('prod-does-not-exist')));
       await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-3'), productSearchCreatePayload('prod-3', { count: 2 })));
       await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-4'), productSearchCreatePayload('wrong-id')));
       await assertFails(setDoc(doc(visitorDb, 'productSearches', 'prod-5'), productSearchCreatePayload('prod-5', { extra: true })));

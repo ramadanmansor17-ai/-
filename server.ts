@@ -19,6 +19,7 @@ import {
   isAdminSessionSecretReady,
   listBackupSummaries,
   loginAdminStep1,
+  migrateLegacyAdminVaultFromOwner,
   pushSecurityAlert,
   readBackupById,
   recoverAdminWithFirebaseOwnerIdToken,
@@ -345,10 +346,43 @@ export function createApp() {
 
     const result = restoreAdminVaultFromOwner(body?.vault, ip, ownerCheck.email || OWNER_ADMIN_EMAIL);
     if (!result.ok) {
-      res.status(400).json({ error: result.error, code: 'VAULT_RESTORE_FAILED' });
+      res.status(400).json({ error: result.error, code: result.code || 'VAULT_RESTORE_FAILED' });
       return;
     }
     res.json(result);
+  });
+
+  app.post('/api/admin/auth/vault/migrate-legacy', requireAdminSecretReady, recoveryLimiter, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const body = req.body as Record<string, unknown> | undefined;
+    const ownerIdToken = typeof body?.ownerIdToken === 'string' ? body.ownerIdToken.trim() : '';
+
+    if (!ownerIdToken) {
+      res.status(401).json({
+        error: 'يتطلب ترحيل الخزنة القديمة توثيق حساب Google للمالك.',
+        code: 'OWNER_VERIFICATION_REQUIRED',
+      });
+      return;
+    }
+
+    const ownerCheck = await verifyFirebaseOwnerIdToken({
+      idToken: ownerIdToken,
+      firebaseApiKey: FIREBASE_CONFIG.apiKey,
+      ownerEmail: OWNER_ADMIN_EMAIL,
+      ip,
+      failureContext: 'محاولة ترحيل خزنة الإدارة القديمة ببريد Google غير مخول',
+    });
+    if (!ownerCheck.ok) {
+      res.status(403).json({ error: ownerCheck.error || 'غير مصرح بترحيل إعدادات الإدارة.', code: 'OWNER_ONLY' });
+      return;
+    }
+
+    const result = migrateLegacyAdminVaultFromOwner(body?.vault, ip, ownerCheck.email || OWNER_ADMIN_EMAIL);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error, code: result.code || 'VAULT_MIGRATION_FAILED' });
+      return;
+    }
+    res.json({ ok: true, twoFactorEnabled: result.twoFactorEnabled, cleanedVault: result.cleanedVault });
   });
 
   app.post('/api/admin/auth/login', requireAdminSecretReady, authLimiter, (req: Request, res: Response) => {

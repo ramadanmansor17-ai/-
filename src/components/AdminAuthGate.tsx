@@ -20,6 +20,7 @@ import {
   verifyAdmin2FAAPI,
 } from '../lib/adminSecurityClient';
 import {
+  migrateLegacyOwnerVaultAndRestore,
   saveAdminVaultToFirestore,
   tryRestoreVaultForOwner,
 } from '../lib/adminVaultSync';
@@ -58,10 +59,12 @@ export function AdminAuthGate({
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [lockoutSec, setLockoutSec] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
+  const [legacyVaultNeedsMigration, setLegacyVaultNeedsMigration] = useState(false);
 
   const attemptOwnerVaultRestore = async (): Promise<boolean> => {
     const outcome = await tryRestoreVaultForOwner();
     if (outcome.status === 'restored') {
+      setLegacyVaultNeedsMigration(false);
       setTwoFactorConfigured(outcome.twoFactorEnabled);
       setInfoNotice(
         outcome.twoFactorEnabled
@@ -72,15 +75,24 @@ export function AdminAuthGate({
       return true;
     }
     if (outcome.status === 'needs_first_setup') {
+      setLegacyVaultNeedsMigration(false);
       setVerifiedOwnerToken(outcome.ownerIdToken);
       setStep('bootstrap');
       return true;
     }
-    if (outcome.status === 'error') {
+    if (outcome.status === 'legacy_colocated') {
+      setLegacyVaultNeedsMigration(true);
       setError(outcome.message);
       setStep('owner-verify');
       return false;
     }
+    if (outcome.status === 'error') {
+      setLegacyVaultNeedsMigration(false);
+      setError(outcome.message);
+      setStep('owner-verify');
+      return false;
+    }
+    setLegacyVaultNeedsMigration(false);
     setStep('owner-verify');
     return false;
   };
@@ -134,6 +146,65 @@ export function AdminAuthGate({
         err instanceof Error && !err.message.includes('popup-closed')
           ? err.message
           : 'تعذّر إتمام التحقق بحساب Google للمالك. يرجى المحاولة مرة أخرى.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleMigrateLegacyVault = async () => {
+    setError(null);
+    setInfoNotice(null);
+    setSubmitting(true);
+    try {
+      if (!auth.currentUser) {
+        const result = await signInWithPopup(auth, googleProvider);
+        if (!result.user.emailVerified || result.user.email?.toLowerCase() !== OWNER_EMAIL.toLowerCase()) {
+          await signOut(auth);
+          setError('حساب Google المختار ليس هو الحساب المعتمد لمالك المتجر.');
+          return;
+        }
+      }
+      const outcome = await migrateLegacyOwnerVaultAndRestore();
+      if (outcome.status === 'needs_owner_signin') {
+        const result = await signInWithPopup(auth, googleProvider);
+        if (!result.user.emailVerified || result.user.email?.toLowerCase() !== OWNER_EMAIL.toLowerCase()) {
+          await signOut(auth);
+          setError('حساب Google المختار ليس هو الحساب المعتمد لمالك المتجر.');
+          return;
+        }
+        const retry = await migrateLegacyOwnerVaultAndRestore();
+        if (retry.status === 'migrated') {
+          setLegacyVaultNeedsMigration(false);
+          setTwoFactorConfigured(retry.twoFactorEnabled);
+          setInfoNotice(
+            retry.twoFactorEnabled
+              ? 'تمت ترقية الخزنة القديمة وإزالة المفتاح من السحابة بنجاح مع الاحتفاظ بكلمة المرور والمصادقة الثنائية (2FA).'
+              : 'تمت ترقية الخزنة القديمة وإزالة المفتاح من السحابة بنجاح مع الاحتفاظ بكلمة المرور.'
+          );
+          setStep('password');
+          return;
+        }
+        setError(retry.status === 'error' ? retry.message : 'تعذّر ترقية الخزنة القديمة.');
+        return;
+      }
+      if (outcome.status === 'migrated') {
+        setLegacyVaultNeedsMigration(false);
+        setTwoFactorConfigured(outcome.twoFactorEnabled);
+        setInfoNotice(
+          outcome.twoFactorEnabled
+            ? 'تمت ترقية الخزنة القديمة وإزالة المفتاح من السحابة بنجاح مع الاحتفاظ بكلمة المرور والمصادقة الثنائية (2FA).'
+            : 'تمت ترقية الخزنة القديمة وإزالة المفتاح من السحابة بنجاح مع الاحتفاظ بكلمة المرور.'
+        );
+        setStep('password');
+        return;
+      }
+      setError(outcome.message);
+    } catch (err) {
+      setError(
+        err instanceof Error && !err.message.includes('popup-closed')
+          ? err.message
+          : 'تعذّر إتمام ترقية الخزنة القديمة. يرجى المحاولة مرة أخرى.'
       );
     } finally {
       setSubmitting(false);
@@ -347,19 +418,43 @@ export function AdminAuthGate({
                   {error}
                 </p>
               )}
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleOwnerGoogleVerify()}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E0303] px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-[#B80000] disabled:opacity-60 cursor-pointer"
-              >
-                <ShieldCheck className="h-4 w-4 text-[#FDE047]" />
-                <span>
-                  {submitting
-                    ? 'جارٍ التحقق واستعادة إعدادات الحماية...'
-                    : 'تسجيل الدخول بحساب Google للمالك'}
-                </span>
-              </button>
+              {legacyVaultNeedsMigration ? (
+                <div className="space-y-3 rounded-xl border border-amber-300/70 bg-amber-50 p-4">
+                  <div className="flex items-start gap-2.5 text-xs leading-5 text-amber-950">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <p>
+                      تم العثور على نسخة قديمة من خزنة المالك. ستقوم الترقية الآمنة بفصل مفتاح التشفير وحذفه نهائياً من السحابة (Firestore) مع الإبقاء على كلمة المرور والمصادقة الثنائية (2FA) ورموز الاسترداد كما هي تماماً.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleMigrateLegacyVault()}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#B80000] px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-[#7A0404] disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${submitting ? 'animate-spin' : ''}`} />
+                    <span>
+                      {submitting
+                        ? 'جارٍ ترقية الخزنة وإزالة المفتاح...'
+                        : 'ترقية الخزنة القديمة وإزالة المفتاح من السحابة'}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleOwnerGoogleVerify()}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E0303] px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-[#B80000] disabled:opacity-60 cursor-pointer"
+                >
+                  <ShieldCheck className="h-4 w-4 text-[#FDE047]" />
+                  <span>
+                    {submitting
+                      ? 'جارٍ التحقق واستعادة إعدادات الحماية...'
+                      : 'تسجيل الدخول بحساب Google للمالك'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void loadStatus()}
